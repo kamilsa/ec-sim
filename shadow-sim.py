@@ -18,7 +18,8 @@ Usage:
   uv run shadow-sim.py my.toml              # use a different config file
   uv run shadow-sim.py --dry-run            # generate shadow.yaml/topology.gml only
   uv run shadow-sim.py --rebuild            # force `docker build` first
-  uv run shadow-sim.py my.toml --clean      # wipe shadow.data/, history, and summary.html
+  uv run shadow-sim.py --netviz-trace       # export a NetVis trace after each run
+  uv run shadow-sim.py my.toml --clean      # wipe shadow.data/, history, traces, and summary.html
 
 Results land in `<output.dir>/shadow.data/hosts/<host>/ec-sim.1000.stdout`.
 """
@@ -666,8 +667,10 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true",
                     help="generate shadow.yaml + topology.gml only; no build or run")
     ap.add_argument("--rebuild", action="store_true", help="force `docker build` first")
+    ap.add_argument("--netviz-trace", action="store_true",
+                    help="export a NetVis trace after each completed run")
     ap.add_argument("--clean", action="store_true",
-                    help="remove previous shadow.data/, runs-history.json, and summary.html")
+                    help="remove previous shadow.data/, NetVis traces, runs-history.json, and summary.html")
     ap.add_argument("--summary-only", action="store_true",
                     help="skip generation/build/run; just summarize an existing run")
     ap.add_argument("--serve", "-s", action="store_true",
@@ -727,6 +730,9 @@ def main() -> None:
     if args.clean:
         shutil.rmtree(out_dir / "shadow.data", ignore_errors=True)
         log(f"cleaned {out_dir / 'shadow.data'}")
+        for trace in out_dir.glob("ec-sim*.netviz.ndjson"):
+            trace.unlink()
+            log(f"cleaned {trace}")
         for name in ("runs-history.json", "summary.html"):
             path = out_dir / name
             try:
@@ -788,18 +794,25 @@ def main() -> None:
                                                DEFAULT_PAYLOAD_SIZE_KIB),
               "warmup_secs": _nonneg_int(sim_cfg, "warmup_secs", DEFAULT_WARMUP_SECS),
               "observe_secs": _nonneg_int(sim_cfg, "observe_secs", DEFAULT_OBSERVE_SECS),
-               "gossipsub_chunk_count": gossipsub_chunk_count_setting(sim_cfg),
-               "gossipsub_rs_data_shards": rs_data,
-               "gossipsub_rs_total_shards": rs_total,
-               "chunked_send_idontwant": chunked_send_idontwant_setting(sim_cfg),
-               "chunked_gossip_lazy": _nonneg_int(
-                  sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY),
-               "flood_publish": flood,
+              "gossipsub_chunk_count": gossipsub_chunk_count_setting(sim_cfg),
+              "rlnc_chunks": _positive_int(sim_cfg, "rlnc_chunks", DEFAULT_RLNC_CHUNKS),
+              "gossipsub_rs_data_shards": rs_data,
+              "gossipsub_rs_total_shards": rs_total,
+              "chunked_send_idontwant": chunked_send_idontwant_setting(sim_cfg),
+              "chunked_gossip_lazy": _nonneg_int(
+                   sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY),
+              "flood_publish": flood,
               "gossip_lazy": lazy,
               "gossip_factor": factor,
               **mesh_meta,
               **hybrid_meta},
             indent=2))
+        if args.netviz_trace:
+            # The next run overwrites shadow.data/, so export each trace now.
+            export_path = out_dir / (f"ec-sim-{run_index}.netviz.ndjson" if runs > 1
+                                     else "ec-sim.netviz.ndjson")
+            subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "export_netviz.py"),
+                            str(out_dir), str(export_path)], check=True)
         summarize(out_dir)
         analyze_and_serve(out_dir, overlays, serve=False, append=True)
 

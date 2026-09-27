@@ -27,6 +27,14 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Shared Shadow clock with microsecond resolution for matching wire events.
+pub fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 /// Lowercase hex of an arbitrary byte slice.
 pub fn hex_bytes(b: &[u8]) -> String {
     let mut s = String::with_capacity(b.len() * 2);

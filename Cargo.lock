@@ -1509,7 +1509,6 @@ dependencies = [
 [[package]]
 name = "libp2p-gossipsub"
 version = "0.50.0"
-source = "git+https://github.com/kamilsa/rust-libp2p?rev=2473afce1b3e05393f86aabdcdf57aa4ab1d6c2e#2473afce1b3e05393f86aabdcdf57aa4ab1d6c2e"
 dependencies = [
  "async-channel",
  "asynchronous-codec",

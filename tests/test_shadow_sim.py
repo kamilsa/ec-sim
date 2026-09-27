@@ -1,6 +1,9 @@
 import importlib.util
 from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "shadow-sim.py"
@@ -187,6 +190,62 @@ class HybridSubscriberSelectionTests(unittest.TestCase):
             shadow_sim.build_args(nodes(1)[0], {"sim": {
                 "mode": "gossipsub-chunked", "seed": 42, "gossipsub_chunk_count": 0,
             }}, [])
+
+
+class NetvizTraceFlagTests(unittest.TestCase):
+    def test_export_requires_flag_and_preserves_trace_names_per_run(self) -> None:
+        cases = [
+            (False, 1, False), (True, 1, False),
+            (False, 2, False), (True, 2, False),
+            (True, 2, True),
+        ]
+        for enabled, runs, dry_run in cases:
+            with self.subTest(enabled=enabled, runs=runs, dry_run=dry_run):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output = Path(tmp) / "output"
+                    output.mkdir()
+                    existing = output / "ec-sim.netviz.ndjson"
+                    existing.write_text("previous trace")
+                    config = Path(tmp) / "sim.toml"
+                    config.write_text(
+                        f'[sim]\nmode = "gossipsub"\nseed = 42\nruns = {runs}\n'
+                        f'[run]\nrunner = "docker"\n'
+                        f'[docker]\nimage_name = "test-image"\n'
+                        f'[output]\ndir = "{output}"\n'
+                    )
+                    exports = []
+
+                    def record_export(command, **kwargs):
+                        exports.append((command, kwargs))
+                        Path(command[-1]).write_text("exported")
+
+                    argv = ["shadow-sim.py", str(config)]
+                    if enabled:
+                        argv.append("--netviz-trace")
+                    if dry_run:
+                        argv.append("--dry-run")
+                    with (mock.patch.object(sys, "argv", argv),
+                          mock.patch.object(shadow_sim, "_generate_run", return_value=(0, {})) as generate,
+                          mock.patch.object(shadow_sim, "image_exists", return_value=True),
+                          mock.patch.object(shadow_sim, "docker_run_shadow") as run_shadow,
+                          mock.patch.object(shadow_sim, "summarize"),
+                          mock.patch.object(shadow_sim, "analyze_and_serve"),
+                          mock.patch.object(shadow_sim.subprocess, "run", side_effect=record_export)):
+                        shadow_sim.main()
+
+                    self.assertEqual(generate.call_count, runs)
+                    self.assertEqual(run_shadow.call_count, 0 if dry_run else runs)
+                    expected = ([f"ec-sim-{i}.netviz.ndjson" for i in range(runs)]
+                                if runs > 1 else ["ec-sim.netviz.ndjson"])
+                    self.assertEqual([Path(cmd[-1]).name for cmd, _ in exports],
+                                     expected if enabled and not dry_run else [])
+                    for command, kwargs in exports:
+                        self.assertEqual(command[:2], [sys.executable,
+                                         str(shadow_sim.REPO_ROOT / "scripts" / "export_netviz.py")])
+                        self.assertEqual(command[-2], str(output))
+                        self.assertTrue(kwargs["check"])
+                    if not enabled or dry_run:
+                        self.assertEqual(existing.read_text(), "previous trace")
 
 
 if __name__ == "__main__":

@@ -1330,7 +1330,12 @@ fn rlnc_push(swarm: &mut Swarm<SimBehaviour>, state: &mut RlncState, exclude: Op
         let Some(coded) = recode(&state.held, &mut state.rng) else {
             continue;
         };
-        let wire = coded.to_wire();
+        let mut wire = coded.to_wire();
+        wire.sender = swarm.local_peer_id().to_string();
+        wire.recipient = peer.to_string();
+        // Different packets can encode to the same bytes; keep one wire id per
+        // send attempt even when the same coded content is forwarded twice.
+        wire.nonce = state.tx;
         state.tx += wire.encoded_len();
         swarm.behaviour_mut().rlnc.send_request(&peer, wire);
     }

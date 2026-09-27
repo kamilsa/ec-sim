@@ -40,3 +40,6 @@ tokio = { version = "1", features = ["full", "test-util"] }
 
 [patch.crates-io]
 quinn-udp = { path = "patch/quinn-udp" }
+
+[patch."https://github.com/kamilsa/rust-libp2p"]
+libp2p-gossipsub = { path = "patch/libp2p-gossipsub" }

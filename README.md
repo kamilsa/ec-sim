@@ -105,7 +105,8 @@ comparison isolates topic separation and the column comparison isolates coding.
 uv run shadow-sim.py                 # build (if needed) + run with ecsim.toml
 uv run shadow-sim.py --dry-run       # generate shadow.yaml / topology.gml only
 uv run shadow-sim.py --rebuild       # force docker build first
-uv run shadow-sim.py --clean         # wipe shadow.data/, run history, and summary.html
+uv run shadow-sim.py --netviz-trace  # also export a NetVis trace after each run
+uv run shadow-sim.py --clean         # wipe shadow.data/, run history, NetVis traces, and summary.html
 uv run shadow-sim.py --serve         # run, snapshot history, serve interactive HTML
 uv run shadow-sim.py --serve-only --overlay other-output
 ```
@@ -116,6 +117,31 @@ supernodes, blobsim geo latency matrix.
 
 Results: `<output.dir>/shadow.data/hosts/<host>/ec-sim.1000.stdout`.
 
+### NetVis propagation trace
+
+Pass `--netviz-trace` to `uv run shadow-sim.py` to export a NetVis trace after
+each completed run. Without the flag, no new NetVis trace is produced; existing
+traces are left in place. The output is `ec-sim.netviz.ndjson` in the output
+directory (`ec-sim-<run_index>.netviz.ndjson` for multiple runs). Load this
+file in NetVis;
+the bundled `ec-sim` decoder animates actual peer-to-peer propagation for all
+eight modes, with reconstruction progress and per-transfer send/arrival times.
+The Gossipsub trace hook records data messages (including forwarded messages,
+duplicates and partials) after successful stream flush / at stream read;
+RLNC records requests at codec write/read. Times are on Shadow's shared clock
+with microsecond resolution. Each particle's position between the two endpoints
+is interpolated between observed send and receive times. Unmatched sends and
+receives are not rendered as deliveries; the exporter reports their counts.
+Control traffic is not rendered as payload transfers.
+The NetVis graph shows links with observed transfers; older traces without
+wire events show configured QUIC peer links instead.
+
+Existing output can be exported manually with
+`python3 scripts/export_netviz.py shadow-output [destination.ndjson]`.
+Runs made before the wire event hooks were added still display node progress,
+but cannot show in-flight transfers. When using the Docker runner, rebuild the
+image (`uv run shadow-sim.py --rebuild`) to include the new wire hooks.
+
 Each node emits structured `EVENT kind=... t_ms=...` lines on Shadow's shared
 realtime clock (`warmup_complete`, `payload_published`, `payload_received`,
 `payload_reconstructed`, `bytes`, `run_end`).
@@ -125,7 +151,7 @@ self-contained `summary.html` is rewritten from that history. Click a table row
 to select a run and see its reconstruction CDF, per-node sent and received byte
 distributions, and a selectable node's sent and received bytes. Supernode bars
 use a distinct color, and distribution titles include mean and median bytes.
-`--clean` wipes the history table so a new campaign starts empty. `--overlay DIR`
+`--clean` wipes the history table and NetVis traces so a new campaign starts empty. `--overlay DIR`
 imports extra output dirs into the same history (skipped if that dir + seed +
 `run_index` is already recorded).
 

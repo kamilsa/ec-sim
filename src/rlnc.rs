@@ -15,6 +15,10 @@ const BYTES_PER_SCALAR: usize = 31;
 /// One coded RLNC packet on the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirePacket {
+    /// Immediate hop endpoints for wire-level timing (not the original builder).
+    pub sender: String,
+    pub recipient: String,
+    pub nonce: u64,
     pub n: u16,
     pub m: u16,
     pub payload_len: u64,
@@ -57,6 +61,9 @@ pub struct Packet {
 impl Packet {
     pub fn to_wire(&self) -> WirePacket {
         WirePacket {
+            sender: String::new(),
+            recipient: String::new(),
+            nonce: 0,
             n: self.n as u16,
             m: self.m as u16,
             payload_len: self.payload_len as u64,

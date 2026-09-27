@@ -6,7 +6,9 @@ use futures::prelude::*;
 use libp2p::request_response::{self, Codec, ProtocolSupport};
 use libp2p::StreamProtocol;
 
+use crate::events::{hex_bytes, now_us};
 use crate::rlnc::WirePacket;
+use sha2::{Digest, Sha256};
 
 pub const RLNC_PROTOCOL: &str = "/ec-sim/rlnc/1.0.0";
 
@@ -28,7 +30,13 @@ impl Codec for RlncCodec {
     {
         let mut vec = Vec::new();
         io.take(16 * 1024 * 1024).read_to_end(&mut vec).await?;
-        WirePacket::decode(&vec).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let packet = WirePacket::decode(&vec).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !packet.sender.is_empty() {
+            let id = hex_bytes(&Sha256::digest(&vec));
+            event!("wire_recv", t_us = now_us(), peer = packet.sender,
+                id = id, topic = RLNC_PROTOCOL, bytes = vec.len());
+        }
+        Ok(packet)
     }
 
     async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<RlncAck>
@@ -49,7 +57,14 @@ impl Codec for RlncCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        io.write_all(&req.encode()).await
+        let data = req.encode();
+        io.write_all(&data).await?;
+        if !req.recipient.is_empty() {
+            let id = hex_bytes(&Sha256::digest(&data));
+            event!("wire_send", t_us = now_us(), peer = req.recipient,
+                id = id, topic = RLNC_PROTOCOL, bytes = data.len());
+        }
+        Ok(())
     }
 
     async fn write_response<T>(

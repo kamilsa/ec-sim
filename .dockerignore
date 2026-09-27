@@ -1,0 +1,7 @@
+target
+shadow-output
+shadow-output-*
+.git
+.venv
+.idea
+**/*.html
