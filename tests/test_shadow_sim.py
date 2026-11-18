@@ -192,6 +192,83 @@ class HybridSubscriberSelectionTests(unittest.TestCase):
             }}, [])
 
 
+class WaggleSettingsTests(unittest.TestCase):
+    def test_waggle_mode_is_accepted_and_the_old_ones_are_gone(self) -> None:
+        self.assertEqual(shadow_sim.mode_setting({"mode": "waggle"}), "waggle")
+        for mode in ("waggle-chunked", "waggle-rs"):
+            with self.subTest(mode=mode), self.assertRaises(SystemExit):
+                shadow_sim.mode_setting({"mode": mode})
+
+    def test_defaults_are_lighthouses_constants(self) -> None:
+        self.assertEqual(shadow_sim.waggle_settings({"mode": "waggle"}), {
+            "waggle_chunk_count": 64,
+            "waggle_push_peers": 2,
+            "waggle_push_phase_ms": 250,
+            "waggle_max_push_share": 2,
+            "waggle_request_delay_ms": 100,
+            "waggle_request_timeout_ms": 500,
+            "waggle_request_timeout_per_byte_us": 16,
+            "waggle_announce_interval_ms": 50,
+            "waggle_max_requests_per_peer": 1,
+            "waggle_max_unanswered_requests": 1,
+        })
+
+    def test_waggle_settings_are_emitted_with_dashes(self) -> None:
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": {
+            "mode": "waggle",
+            "seed": 42,
+            "waggle_chunk_count": 128,
+            "waggle_push_peers": 0,
+        }}, [])
+
+        self.assertIn("--mode waggle", args)
+        self.assertIn("--waggle-chunk-count 128", args)
+        # Zero push peers is pull-only dissemination, not an error.
+        self.assertIn("--waggle-push-peers 0", args)
+        self.assertIn("--waggle-request-timeout-per-byte-us 16", args)
+        self.assertNotIn("waggle_", args)
+
+    def test_waggle_keys_are_independent_of_the_gossipsub_ones(self) -> None:
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": {
+            "mode": "waggle", "seed": 42, "gossipsub_chunk_count": 16,
+        }}, [])
+        self.assertIn("--waggle-chunk-count 64", args)
+
+    def test_waggle_rejects_invalid_settings(self) -> None:
+        for key, value in [
+            ("waggle_chunk_count", 0),
+            ("waggle_chunk_count", 48),
+            ("waggle_chunk_count", 512),
+            ("waggle_max_push_share", 0),
+            ("waggle_max_requests_per_peer", 0),
+            ("waggle_max_unanswered_requests", 0),
+            ("waggle_push_peers", -1),
+            ("waggle_request_delay_ms", True),
+            ("payload_size_kib", 10 * 1024 + 1),
+        ]:
+            with self.subTest(key=key, value=value), self.assertRaises(SystemExit):
+                shadow_sim.waggle_settings({"mode": "waggle", key: value})
+        # The payload bound only applies to waggle.
+        shadow_sim.waggle_settings({"mode": "gossipsub", "payload_size_kib": 16 * 1024})
+
+    def test_one_dial_per_pair_keeps_the_peer_graph(self) -> None:
+        def dial_pairs(one_dial_per_pair: bool) -> list[tuple[int, int]]:
+            hosts = nodes(8)
+            for node in hosts:
+                node.ip = f"10.0.0.{node.index}"
+            by_addr = {f"/ip4/{n.ip}/udp/{shadow_sim.CL_PORT}/quic-v1": n.index for n in hosts}
+            dials = shadow_sim.wire_peers(hosts, 4, shadow_sim.random.Random(3),
+                                          one_dial_per_pair=one_dial_per_pair)
+            return [(node, by_addr[addr]) for node, addrs in dials.items() for addr in addrs]
+
+        both = dial_pairs(False)
+        once = dial_pairs(True)
+        # Same undirected graph, and no pair dialed from both ends.
+        self.assertEqual({frozenset(p) for p in both}, {frozenset(p) for p in once})
+        self.assertEqual(len(once), len({frozenset(p) for p in once}))
+        self.assertGreater(len(both), len(once))
+
+
 class NetvizTraceFlagTests(unittest.TestCase):
     def test_export_requires_flag_and_preserves_trace_names_per_run(self) -> None:
         cases = [

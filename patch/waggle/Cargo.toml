@@ -1,0 +1,44 @@
+# dknopik/waggle (https://github.com/dknopik/waggle), branch `alternate-design`
+# at commit f437548aae1ff89f64209ef06b3b451e12de7ee8 -- the exact revision
+# Lighthouse's `waggle-eip-8411` branch pins in its Cargo.lock. Every file but
+# this manifest is byte-identical to that commit (the upstream Cargo.lock is
+# dropped; ec-sim's lock governs). The only ec-sim change:
+#
+#  1. libp2p / prost-codec come from the kamilsa/rust-libp2p fork rev ec-sim
+#     uses (libp2p 0.57, prost-codec 0.4) instead of sigp/rust-libp2p a5abdd2
+#     (libp2p 0.58): a waggle Behaviour built against another libp2p cannot be
+#     composed into ec-sim's swarm.
+#
+# Byte accounting and NetVis wire tracing live in ec-sim (src/waggle_payload.rs),
+# at the channel boundary waggle hands to the application, so the library stays
+# unpatched.
+[package]
+name = "waggle"
+authors = ["João Oliveira <hello@jxs.pt>", "Daniel Knopik <daniel@dknopik.de>"]
+categories = ["network-programming", "asynchronous"]
+description = "Waggle protocol implementation"
+edition = "2024"
+keywords = ["peer-to-peer", "libp2p", "networking", "gossip"]
+license = "MIT"
+repository = "https://github.com/sigp/waggle"
+version = "0.1.0"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"
+
+[dependencies]
+async-channel = "2.5.0"
+asynchronous-codec = "0.7"
+bytes = "1"
+futures = "0.3"
+libp2p = { git = "https://github.com/kamilsa/rust-libp2p", rev = "2473afce1b3e05393f86aabdcdf57aa4ab1d6c2e"}
+prost = "0.14"
+prost-codec = { git = "https://github.com/kamilsa/rust-libp2p", rev = "2473afce1b3e05393f86aabdcdf57aa4ab1d6c2e" }
+thiserror = "2.0.20"
+tracing = "0.1"
+
+[dev-dependencies]
+libp2p = { git = "https://github.com/kamilsa/rust-libp2p", rev = "2473afce1b3e05393f86aabdcdf57aa4ab1d6c2e", features = ["ed25519", "plaintext", "tokio", "yamux"] }
+rand = "0.10"
+tokio = { version = "1", features = ["macros", "rt", "time"] }

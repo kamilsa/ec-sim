@@ -40,9 +40,35 @@ impl CellBitmap {
         b
     }
 
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The packed bits (`ceil(len / 8)` bytes, bit `i` at `bytes[i / 8] >> (i % 8)`).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bits
+    }
+
+    /// Rebuild a `len`-bit bitmap from [`CellBitmap::as_bytes`]. Rejects a wrong
+    /// byte count or any bit set at or beyond `len`, so equal bitmaps always
+    /// have equal bytes.
+    pub fn from_bytes(len: usize, bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != len.div_ceil(8) {
+            return None;
+        }
+        let tail = len % 8;
+        if tail != 0 && bytes.last().is_some_and(|last| last >> tail != 0) {
+            return None;
+        }
+        Some(Self {
+            len,
+            bits: bytes.to_vec(),
+        })
+    }
+
+    /// Indices of the set bits, ascending.
+    pub fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.len).filter(|&i| self.get(i))
     }
 
     pub fn get(&self, idx: usize) -> bool {

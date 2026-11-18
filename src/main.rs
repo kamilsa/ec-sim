@@ -12,6 +12,7 @@ mod gossipsub_chunks;
 mod payload_chunks;
 mod rlnc;
 mod rlnc_proto;
+mod waggle_payload;
 
 use crate::coding::{
     decode_payload_with, encode_payload_shards, encode_payload_shards_with, ColumnShardMessage,
@@ -23,7 +24,7 @@ use crate::network::{
     content_message_id_for, dial_peers, gossip_byte_totals, keypair_from_seed,
     mesh_peer_count, payload_chunk_topic, payload_chunked_topic, payload_rs_topic, payload_topic,
     subscribe_partial, GossipTuning, MeshTuning,
-    SimBehaviour, SimBehaviourEvent, MAX_CHUNK_SUBNETS, NUM_COLUMNS,
+    SimBehaviour, SimBehaviourEvent, MAX_CHUNK_SUBNETS, NUM_COLUMNS, TOPIC_WAGGLE_PAYLOAD,
 };
 use crate::gossipsub_chunks::{split_payload, GossipsubChunkAssembler, GossipsubChunkMessage};
 use crate::payload_chunks::{
@@ -32,6 +33,10 @@ use crate::payload_chunks::{
 };
 use crate::rlnc::{encode_source, recode, verify_packet, Decoder, Packet, WirePacket};
 use crate::rlnc_proto::RlncAck;
+use crate::waggle_payload::{
+    build_payload_chunks, waggle_config, NewPayload, ServiceEvent, ServiceMessage, WaggleHandle,
+    WaggleParams, WaggleService, WaggleStats, MAX_PAYLOAD_SIZE,
+};
 use clap::{Parser, ValueEnum};
 use futures::StreamExt;
 use libp2p::{gossipsub, request_response, swarm::SwarmEvent, Multiaddr, PeerId, Swarm};
@@ -63,6 +68,8 @@ enum Mode {
     GossipsubRs,
     Hybrid,
     Rlnc,
+    /// Lighthouse's EIP-8411 payload dissemination over waggle.
+    Waggle,
 }
 
 impl std::fmt::Display for Mode {
@@ -76,6 +83,7 @@ impl std::fmt::Display for Mode {
             Mode::GossipsubRs => "gossipsub-rs",
             Mode::Hybrid => "hybrid",
             Mode::Rlnc => "rlnc",
+            Mode::Waggle => "waggle",
         })
     }
 }
@@ -278,6 +286,53 @@ struct Cli {
     /// `gossipsub-rs`: total shards after Reed-Solomon extension.
     #[arg(long, default_value_t = PAYLOAD_TOTAL_SHARDS, value_parser = parse_positive_usize)]
     gossipsub_rs_total_shards: usize,
+
+    /// `waggle`: chunks the payload is split into
+    /// (`TOTAL_EXECUTION_PAYLOAD_CHUNKS`); a power of two, at most 256.
+    #[arg(long, default_value_t = 64, value_parser = parse_positive_usize)]
+    waggle_chunk_count: usize,
+
+    /// `waggle`: peers each valid chunk is pushed to (`PUSH_PEERS`).
+    #[arg(long, default_value_t = 2)]
+    waggle_push_peers: usize,
+
+    /// `waggle`: how long after its first valid chunk a relay pushes
+    /// (`PUSH_PHASE`); later chunks are only announced and pulled.
+    #[arg(long, default_value_t = 250)]
+    waggle_push_phase_ms: u64,
+
+    /// `waggle`: the most pushes a peer gets, as a multiple of its even share
+    /// (`MAX_PUSH_SHARE`).
+    #[arg(long, default_value_t = 2, value_parser = parse_positive_usize)]
+    waggle_max_push_share: usize,
+
+    /// `waggle`: wait after tracking a payload before requesting the chunks it
+    /// lacks (`REQUEST_DELAY`).
+    #[arg(long, default_value_t = 100)]
+    waggle_request_delay_ms: u64,
+
+    /// `waggle`: base timeout of a chunk request (`REQUEST_TIMEOUT`).
+    #[arg(long, default_value_t = 500)]
+    waggle_request_timeout_ms: u64,
+
+    /// `waggle`: request timeout added per chunk byte
+    /// (`REQUEST_TIMEOUT_PER_BYTE`).
+    #[arg(long, default_value_t = 16)]
+    waggle_request_timeout_per_byte_us: u64,
+
+    /// `waggle`: least time between announcements of what we have
+    /// (`ANNOUNCE_INTERVAL`).
+    #[arg(long, default_value_t = 50)]
+    waggle_announce_interval_ms: u64,
+
+    /// `waggle`: requests outstanding per peer (`MAX_REQUESTS_PER_PEER`).
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    waggle_max_requests_per_peer: usize,
+
+    /// `waggle`: timed-out requests after which a peer is no longer asked
+    /// (`MAX_UNANSWERED_REQUESTS`).
+    #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
+    waggle_max_unanswered_requests: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,6 +412,23 @@ fn gossipsub_rs_params(cli: &Cli) -> RsParams {
     }
 }
 
+/// Lighthouse's dissemination parameters, as configured.
+fn waggle_params(cli: &Cli) -> WaggleParams {
+    WaggleParams {
+        chunk_count: cli.waggle_chunk_count,
+        push_peers: cli.waggle_push_peers,
+        push_phase: Duration::from_millis(cli.waggle_push_phase_ms),
+        max_push_share: cli.waggle_max_push_share,
+        request_delay: Duration::from_millis(cli.waggle_request_delay_ms),
+        request_timeout: Duration::from_millis(cli.waggle_request_timeout_ms),
+        request_timeout_per_byte: Duration::from_micros(cli.waggle_request_timeout_per_byte_us),
+        announce_interval: Duration::from_millis(cli.waggle_announce_interval_ms),
+        max_requests_per_peer: cli.waggle_max_requests_per_peer,
+        max_unanswered_requests: cli.waggle_max_unanswered_requests,
+        ..WaggleParams::default()
+    }
+}
+
 fn payload_hash(payload: &[u8]) -> String {
     let digest = Sha256::digest(payload);
     hex_bytes(&digest)
@@ -401,7 +473,12 @@ fn primary_mesh_tuning(mode: Mode, tuning: &GossipTuning) -> MeshTuning {
     }
 }
 
-fn warmup_ready(swarm: &Swarm<SimBehaviour>, cli: &Cli, tuning: &GossipTuning) -> bool {
+fn warmup_ready(
+    swarm: &Swarm<SimBehaviour>,
+    cli: &Cli,
+    tuning: &GossipTuning,
+    state: &ModeState,
+) -> bool {
     let dial_count = cli.peers.len();
     if dial_count == 0 {
         return true;
@@ -411,6 +488,11 @@ fn warmup_ready(swarm: &Swarm<SimBehaviour>, cli: &Cli, tuning: &GossipTuning) -
     let conn_ok = connected >= dial_count.min(primary_mesh.mesh_n.max(1));
     if cli.mode == Mode::Rlnc {
         return conn_ok;
+    }
+    // Waggle has no mesh. It subscribes on every connection and only sends to
+    // peers whose subscription is mutual: wait until every connected peer's is.
+    if let ModeState::Waggle(waggle) = state {
+        return conn_ok && waggle.stats.mutual_peers() >= connected;
     }
     let mesh = mesh_peer_count(swarm, &mesh_topic(cli.mode));
     let mesh_ok = mesh >= primary_mesh.mesh_n_low.min(connected.max(1));
@@ -1118,9 +1200,13 @@ enum ModeState {
     GossipsubRs(RsSubnetState),
     /// Boxed: `RlncState` embeds an RNG and dwarfs the other variants.
     Rlnc(Box<RlncState>),
+    /// `waggle`: the handle to the dissemination service.
+    Waggle(Box<WaggleNode>),
 }
 
-fn build_mode_state(cli: &Cli) -> ModeState {
+/// `waggle` takes the node of the service started on the swarm's topic
+/// receiver; other modes take `None`.
+fn build_mode_state(cli: &Cli, waggle: Option<WaggleNode>) -> ModeState {
     match cli.mode {
         Mode::RsPartial => ModeState::RsPartial(RsPartialState {
             assembler: PayloadChunkAssembler::new(4),
@@ -1138,6 +1224,7 @@ fn build_mode_state(cli: &Cli) -> ModeState {
             cli.rlnc_fanout,
             cli.seed,
         ))),
+        Mode::Waggle => ModeState::Waggle(Box::new(waggle.expect("waggle service is started"))),
         // Covers rs-subnets and the hybrid chunk-subscriber role; a hybrid node
         // without that role only ever sees full payload gossip.
         _ if chunk_subscriber(cli.mode, cli.rs_subnet_subscriber) => {
@@ -1179,6 +1266,12 @@ fn publish_payload(
         Mode::Rlnc => {
             if let ModeState::Rlnc(rlnc) = state {
                 publish_rlnc(swarm, rlnc, payload, reconstructed, cli.seed);
+            }
+        }
+        Mode::Waggle => {
+            if let ModeState::Waggle(waggle) = state {
+                waggle.track(payload, true);
+                mark_reconstructed(reconstructed, payload);
             }
         }
         Mode::Gossipsub | Mode::Hybrid => {
@@ -1274,7 +1367,96 @@ fn handle_swarm_event(
                 handle_rlnc_packet(swarm, rlnc, reconstructed, peer, request);
             }
         }
+        // A peer subscribed to us: hand its send queue to the service. A
+        // subscription we have no use for ends as its sender is dropped.
+        SwarmEvent::Behaviour(SimBehaviourEvent::Waggle(waggle::behaviour::Event::Subscribed {
+            peer_id,
+            connection_id,
+            topic_id,
+            sender,
+        })) if topic_id == TOPIC_WAGGLE_PAYLOAD.as_bytes() => {
+            if let ModeState::Waggle(waggle) = state {
+                waggle.send(ServiceMessage::PeerSubscribed {
+                    peer_id,
+                    connection_id,
+                    sender,
+                });
+            }
+        }
         _ => {}
+    }
+}
+
+/// The slot of the simulated payload. Peers check that metadata claims it.
+const WAGGLE_SLOT: u64 = 1;
+
+/// Seed of the payload in mode `waggle`, the same on every node. No block is
+/// gossiped, so every node derives the commitment to the chunks, which a block
+/// would carry, from the payload itself.
+const WAGGLE_PAYLOAD_SEED: u64 = 0;
+
+/// Per-node state of mode `waggle`. The dissemination itself runs in the
+/// [`WaggleService`] task, like Lighthouse's `PayloadDisseminationService`;
+/// this feeds it the payload and peer subscriptions.
+struct WaggleNode {
+    params: WaggleParams,
+    messages: tokio::sync::mpsc::Sender<ServiceMessage>,
+    stats: Arc<WaggleStats>,
+}
+
+impl WaggleNode {
+    fn new(params: WaggleParams, handle: WaggleHandle) -> (Self, ServiceEvents) {
+        let node = Self {
+            params,
+            messages: handle.messages,
+            stats: handle.stats,
+        };
+        (node, handle.events)
+    }
+
+    fn send(&self, message: ServiceMessage) {
+        if let Err(err) = self.messages.try_send(message) {
+            warn!(%err, "waggle service queue unavailable");
+        }
+    }
+
+    /// Has the service track `payload`, and with `publish` hands it the chunks.
+    /// Every node tracks the payload from the start, as if its block had
+    /// arrived before: Lighthouse only tracks the payloads of blocks it has.
+    fn track(&self, payload: &[u8], publish: bool) {
+        let (chunks, payload_chunks_root) = match build_payload_chunks(payload, &self.params) {
+            Ok(built) => built,
+            Err(err) => {
+                warn!(%err, "waggle chunking failed");
+                return;
+            }
+        };
+        if publish {
+            event!(
+                "payload_published",
+                bytes = payload.len(),
+                hash = payload_hash(payload),
+                chunks = chunks.len(),
+                payload_chunks_root = hex_bytes(&payload_chunks_root)
+            );
+        }
+        self.send(ServiceMessage::NewPayload(NewPayload {
+            payload_chunks_root,
+            // The object id, Lighthouse's block root: there is no block here.
+            block_root: payload_chunks_root,
+            slot: WAGGLE_SLOT,
+            chunks: publish.then_some(chunks),
+        }));
+    }
+}
+
+/// Reassembled payloads coming back from the service.
+type ServiceEvents = tokio::sync::mpsc::UnboundedReceiver<ServiceEvent>;
+
+async fn next_service_event(events: &mut Option<ServiceEvents>) -> Option<ServiceEvent> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1415,6 +1597,12 @@ fn finish(swarm: &Swarm<SimBehaviour>, reconstructed: bool, state: &ModeState) {
         tx += rlnc.tx;
         rx += rlnc.rx;
     }
+    // Waggle frames are counted by the service, at its channels.
+    if let ModeState::Waggle(waggle) = state {
+        tx += waggle.stats.tx();
+        rx += waggle.stats.rx();
+        waggle.stats.emit();
+    }
     event!("bytes", tx = tx, rx = rx);
     event!("run_end", reconstructed = reconstructed);
 }
@@ -1449,6 +1637,7 @@ async fn main() {
             | Mode::GossipsubRs
             | Mode::Hybrid
             | Mode::Rlnc
+            | Mode::Waggle
     ) {
         eprintln!("error: mode {} is not implemented yet", cli.mode);
         std::process::exit(1);
@@ -1458,6 +1647,21 @@ async fn main() {
         if let Err(error) = RsParams::new(cli.gossipsub_rs_data_shards, cli.gossipsub_rs_total_shards)
         {
             eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    }
+
+    let waggle_params = waggle_params(&cli);
+    if cli.mode == Mode::Waggle {
+        if let Err(error) = waggle_params.validate() {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+        if cli.payload_size_kib.saturating_mul(1024) > MAX_PAYLOAD_SIZE {
+            eprintln!(
+                "error: waggle payloads are at most MAX_PAYLOAD_SIZE ({MAX_PAYLOAD_SIZE} bytes), got {} KiB",
+                cli.payload_size_kib
+            );
             std::process::exit(1);
         }
     }
@@ -1486,7 +1690,16 @@ async fn main() {
         "ec-sim starting"
     );
 
-    let (mut swarm, local_peer_id) = build_swarm(cli.seed, cli.listen_port, &tuning);
+    let (mut swarm, local_peer_id) =
+        build_swarm(
+            cli.seed,
+            cli.listen_port,
+            &tuning,
+            waggle_config(&waggle_params, TOPIC_WAGGLE_PAYLOAD),
+            // Lighthouse keeps one connection per peer, which the waggle
+            // service relies on to tell a peer's current subscriptions apart.
+            (cli.mode == Mode::Waggle).then_some(1),
+        );
     info!(%local_peer_id, "swarm built");
 
     if let Some(path) = &cli.peer_list {
@@ -1504,6 +1717,8 @@ async fn main() {
     }
 
     let topic = mesh_topic(cli.mode);
+    // `waggle`: the receiver of the payload topic's events, for the service.
+    let mut waggle_topic_events = None;
     match cli.mode {
         Mode::RsPartial => subscribe_partial(&mut swarm, &topic),
         Mode::RsSubnets => {
@@ -1542,7 +1757,13 @@ async fn main() {
             }
         }
         Mode::Rlnc => {}
-        _ => {
+        Mode::Waggle => {
+            waggle_topic_events = swarm
+                .behaviour_mut()
+                .waggle
+                .subscribe(TOPIC_WAGGLE_PAYLOAD.as_bytes().to_vec());
+        }
+        Mode::Gossipsub | Mode::GossipsubChunked | Mode::GossipsubRs => {
             swarm
                 .behaviour_mut()
                 .gossipsub
@@ -1551,12 +1772,29 @@ async fn main() {
         }
     }
     info!(topic = %topic, "subscribed");
+    if cli.mode == Mode::Waggle {
+        info!(topic = TOPIC_WAGGLE_PAYLOAD, "subscribed (waggle)");
+    }
 
     dial_peers(&mut swarm, &cli.peers);
 
-    let payload = make_payload(cli.seed, cli.payload_size_kib.saturating_mul(1024));
+    let payload_seed = if cli.mode == Mode::Waggle {
+        WAGGLE_PAYLOAD_SEED
+    } else {
+        cli.seed
+    };
+    let payload = make_payload(payload_seed, cli.payload_size_kib.saturating_mul(1024));
     let topics = TopicHashes::new();
-    let mut mode_state = build_mode_state(&cli);
+    let mut waggle_events = None;
+    let waggle_node = waggle_topic_events.map(|topic_events| {
+        let handle =
+            WaggleService::spawn(waggle_params, TOPIC_WAGGLE_PAYLOAD, topic_events, cli.seed);
+        let (node, events) = WaggleNode::new(waggle_params, handle);
+        waggle_events = Some(events);
+        node.track(&payload, false);
+        node
+    });
+    let mut mode_state = build_mode_state(&cli, waggle_node);
 
     let start = Instant::now();
     let warmup_min = Duration::from_secs(cli.warmup_secs);
@@ -1570,6 +1808,9 @@ async fn main() {
 
     loop {
         tokio::select! {
+            Some(ServiceEvent::Reassembled { payload }) = next_service_event(&mut waggle_events) => {
+                mark_reconstructed(&mut reconstructed, &payload);
+            }
             event = swarm.select_next_some() => {
                 handle_swarm_event(
                     &mut swarm,
@@ -1585,13 +1826,19 @@ async fn main() {
                 if !warmup_done {
                     let timed_out = now.duration_since(start) >= warmup_timeout;
                     let waited = now.duration_since(start) >= warmup_min;
-                    if (waited && warmup_ready(&swarm, &cli, &tuning)) || timed_out {
+                    if (waited && warmup_ready(&swarm, &cli, &tuning, &mode_state)) || timed_out {
                         let connected = swarm.connected_peers().count();
                         let mesh = mesh_peer_count(&swarm, &topic);
+                        // Waggle has no mesh; also report its mutual peers.
+                        let waggle_peers = match &mode_state {
+                            ModeState::Waggle(waggle) => waggle.stats.mutual_peers().to_string(),
+                            _ => "NA".to_string(),
+                        };
                         event!(
                             "warmup_complete",
                             connected = connected,
                             mesh = mesh,
+                            waggle_peers = waggle_peers,
                             timed_out = timed_out
                         );
                         warmup_done = true;
@@ -1780,7 +2027,7 @@ mod tests {
             "48",
         ])
         .unwrap();
-        match build_mode_state(&cli) {
+        match build_mode_state(&cli, None) {
             ModeState::GossipsubRs(state) => {
                 assert_eq!(state.shards.len(), 48);
                 assert_eq!(state.params.data, 32);
@@ -1917,6 +2164,82 @@ mod tests {
             mesh_topic(Mode::GossipsubChunked).to_string(),
             payload_chunked_topic().to_string()
         );
+    }
+
+    #[test]
+    fn waggle_mode_defaults_to_lighthouses_parameters() {
+        let cli = Cli::try_parse_from(["ec-sim", "--mode", "waggle"]).unwrap();
+        assert_eq!(cli.mode, Mode::Waggle);
+        assert_eq!(cli.mode.to_string(), "waggle");
+        assert_eq!(waggle_params(&cli), WaggleParams::default());
+        assert_eq!(gossip_tuning(&cli).chunk_subnet_count, 0);
+    }
+
+    #[test]
+    fn waggle_flags_set_the_parameters() {
+        let cli = Cli::try_parse_from([
+            "ec-sim",
+            "--mode",
+            "waggle",
+            "--waggle-chunk-count",
+            "128",
+            "--waggle-push-peers",
+            "4",
+            "--waggle-push-phase-ms",
+            "1000",
+            "--waggle-max-push-share",
+            "3",
+            "--waggle-request-delay-ms",
+            "0",
+            "--waggle-request-timeout-ms",
+            "300",
+            "--waggle-request-timeout-per-byte-us",
+            "8",
+            "--waggle-announce-interval-ms",
+            "20",
+            "--waggle-max-requests-per-peer",
+            "2",
+            "--waggle-max-unanswered-requests",
+            "3",
+        ])
+        .unwrap();
+        let params = waggle_params(&cli);
+        assert_eq!(
+            params,
+            WaggleParams {
+                chunk_count: 128,
+                push_peers: 4,
+                push_phase: Duration::from_millis(1000),
+                max_push_share: 3,
+                request_delay: Duration::ZERO,
+                request_timeout: Duration::from_millis(300),
+                request_timeout_per_byte: Duration::from_micros(8),
+                announce_interval: Duration::from_millis(20),
+                max_requests_per_peer: 2,
+                max_unanswered_requests: 3,
+                ..WaggleParams::default()
+            }
+        );
+        assert!(params.validate().is_ok());
+    }
+
+    #[test]
+    fn waggle_flags_reject_zero_counts() {
+        for flag in [
+            "--waggle-chunk-count",
+            "--waggle-max-push-share",
+            "--waggle-max-requests-per-peer",
+            "--waggle-max-unanswered-requests",
+        ] {
+            assert!(
+                Cli::try_parse_from(["ec-sim", "--mode", "waggle", flag, "0"]).is_err(),
+                "{flag}"
+            );
+        }
+        // Zero push peers is pull-only dissemination, not an error.
+        let cli =
+            Cli::try_parse_from(["ec-sim", "--mode", "waggle", "--waggle-push-peers", "0"]).unwrap();
+        assert!(waggle_params(&cli).validate().is_ok());
     }
 
     #[test]

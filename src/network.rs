@@ -1,8 +1,10 @@
-//! Networking layer: libp2p swarm with QUIC transport and Gossipsub.
+//! Networking layer: libp2p swarm with QUIC transport, Gossipsub, the RLNC
+//! push protocol and Waggle.
 //!
 //! Builds and configures the swarm; the node loop in `main.rs` drives it.
 
 use libp2p::{
+    connection_limits,
     gossipsub::{self, IdentTopic, MessageAuthenticity},
     identity,
     swarm::NetworkBehaviour,
@@ -23,6 +25,10 @@ pub const TOPIC_PAYLOAD_CHUNKED: &str = "/ec/payload_chunked/1";
 
 /// Single-topic Reed-Solomon shard topic (mode `gossipsub-rs`).
 pub const TOPIC_PAYLOAD_RS: &str = "/ec/payload_rs/1";
+
+/// Waggle topic carrying payload chunks (mode `waggle`), like Lighthouse's
+/// `/eth2/{fork_digest}/execution_payload/ssz_snappy` waggle topic.
+pub const TOPIC_WAGGLE_PAYLOAD: &str = "/ec/waggle_payload/1";
 
 /// Number of column subnets (one gossipsub topic per RS shard).
 pub const NUM_COLUMNS: usize = 128;
@@ -80,11 +86,16 @@ pub fn chunk_subnet_from_topic(topic: &str) -> Option<usize> {
 /// The composed libp2p behaviour for the simulator.
 ///
 /// Gossipsub modes, including hybrid payload-and-subnet propagation, share the
-/// same swarm. RLNC uses its push protocol on the same QUIC connections.
+/// same swarm. RLNC uses its push protocol and Waggle its per-topic streams on
+/// the same QUIC connections.
 #[derive(NetworkBehaviour)]
 pub struct SimBehaviour {
+    /// First, so that it denies connections before the others see them, as in
+    /// Lighthouse.
+    pub connection_limits: connection_limits::Behaviour,
     pub gossipsub: gossipsub::Behaviour,
     pub rlnc: crate::rlnc_proto::RlncBehaviour,
+    pub waggle: waggle::behaviour::Behaviour,
 }
 
 /// Build a deterministic libp2p keypair from a seed.
@@ -286,6 +297,8 @@ pub fn build_swarm(
     seed: u64,
     listen_port: u16,
     tuning: &GossipTuning,
+    waggle_config: waggle::config::Config,
+    max_connections_per_peer: Option<u32>,
 ) -> (Swarm<SimBehaviour>, PeerId) {
     let keypair = keypair_from_seed(seed);
     let local_peer_id = PeerId::from(keypair.public());
@@ -300,8 +313,13 @@ pub fn build_swarm(
     .expect("valid gossipsub behaviour");
 
     let behaviour = SimBehaviour {
+        connection_limits: connection_limits::Behaviour::new(
+            connection_limits::ConnectionLimits::default()
+                .with_max_established_per_peer(max_connections_per_peer),
+        ),
         gossipsub,
         rlnc: crate::rlnc_proto::rlnc_behaviour(),
+        waggle: waggle::behaviour::Behaviour::new(waggle_config),
     };
 
     let swarm = SwarmBuilder::with_existing_identity(keypair)

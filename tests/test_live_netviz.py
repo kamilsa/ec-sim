@@ -33,6 +33,10 @@ class LiveNetvizTests(unittest.TestCase):
     def test_hybrid_mode_forwards_payload_and_shards(self) -> None:
         self.run_chain("hybrid", 23237)
 
+    @unittest.skipUnless(BIN.exists(), "build ec-sim with cargo build first")
+    def test_waggle_mode_forwards_chunks(self) -> None:
+        self.run_chain("waggle", 23247)
+
     def run_chain(self, mode: str, base_port: int) -> None:
         ids = subprocess.check_output([str(BIN), "--dump-peer-ids", "51,52,53"], text=True).splitlines()
         with tempfile.TemporaryDirectory() as temp:
@@ -64,11 +68,14 @@ class LiveNetvizTests(unittest.TestCase):
                        "--warmup-secs", "2", "--observe-secs", "2",
                        "--execution-mesh-n-low", "1", "--execution-mesh-outbound-min", "1",
                        "--rlnc-chunks", "2", "--rlnc-fanout", "1",
-                       "--gossipsub-chunk-count", "2"]
+                       "--gossipsub-chunk-count", "2",
+                       "--waggle-chunk-count", "2"]
                 for profile in ("chunked", "gossipsub-rs", "subnet", "chunk-subnet", "partial"):
                     cmd.extend([f"--{profile}-mesh-n-low", "1",
                                 f"--{profile}-mesh-outbound-min", "1"])
-                for target in ([0, 2] if i == 1 else [1]):
+                # Waggle keeps one connection per peer, so only node001 dials.
+                dials = ([0, 2] if i == 1 else []) if mode == "waggle" else ([0, 2] if i == 1 else [1])
+                for target in dials:
                     cmd.extend(["--peer", addresses[target]])
                 if i == 0:
                     cmd.append("--builder")
@@ -94,6 +101,14 @@ class LiveNetvizTests(unittest.TestCase):
                     self.assertTrue(any(t["layer"] == "shard" for t in transfers), stats)
                 if mode in ("gossipsub-chunked", "gossipsub-rs", "chunk-subnets", "rs-subnets"):
                     self.assertTrue(any(isinstance(t["index"], int) for t in transfers), stats)
+                if mode == "waggle":
+                    # The chunks ride waggle, one per message, so every
+                    # transfer that carries one has its index.
+                    self.assertEqual({t["layer"] for t in transfers}, {"chunk"}, stats)
+                    self.assertTrue(any(isinstance(t["index"], int) for t in transfers), stats)
+                    for i in range(3):
+                        log = (hosts / f"node{i:03}" / "ec-sim.1000.stdout").read_text()
+                        self.assertIn("EVENT kind=payload_reconstructed", log, f"node{i:03}")
             finally:
                 for process, out in processes:
                     if process.poll() is None:

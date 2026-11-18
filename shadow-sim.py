@@ -45,7 +45,7 @@ EC_SIM_BIN_DOCKER = "/opt/ecsim/ec-sim"
 EC_SIM_BIN_NATIVE = str(REPO_ROOT / "target" / "release" / "ec-sim")
 
 MODES = {"gossipsub", "gossipsub-chunked", "gossipsub-rs", "rs-partial", "rs-subnets",
-         "chunk-subnets", "hybrid", "rlnc"}
+         "chunk-subnets", "hybrid", "rlnc", "waggle"}
 HYBRID_SELECTIONS = {"fraction", "supernodes"}
 DEFAULT_MODE = "gossipsub"
 DEFAULT_FLOOD_PUBLISH = False
@@ -74,6 +74,23 @@ DEFAULT_CHUNKED_SEND_IDONTWANT = False
 DEFAULT_CHUNKED_GOSSIP_LAZY = 0
 DEFAULT_RLNC_CHUNKS = 10
 DEFAULT_RLNC_FANOUT = 40
+# `waggle`: Lighthouse's EIP-8411 constants (beacon_node/network/src/
+# waggle_handlers/payload.rs); keep in sync with the --waggle-* defaults in
+# src/main.rs. (key, default, minimum)
+WAGGLE_SETTINGS = (
+    ("waggle_chunk_count", 64, 1),                 # TOTAL_EXECUTION_PAYLOAD_CHUNKS
+    ("waggle_push_peers", 2, 0),                   # PUSH_PEERS
+    ("waggle_push_phase_ms", 250, 0),              # PUSH_PHASE
+    ("waggle_max_push_share", 2, 1),               # MAX_PUSH_SHARE
+    ("waggle_request_delay_ms", 100, 0),           # REQUEST_DELAY
+    ("waggle_request_timeout_ms", 500, 0),         # REQUEST_TIMEOUT
+    ("waggle_request_timeout_per_byte_us", 16, 0), # REQUEST_TIMEOUT_PER_BYTE
+    ("waggle_announce_interval_ms", 50, 0),        # ANNOUNCE_INTERVAL
+    ("waggle_max_requests_per_peer", 1, 1),        # MAX_REQUESTS_PER_PEER
+    ("waggle_max_unanswered_requests", 1, 1),      # MAX_UNANSWERED_REQUESTS
+)
+# MAX_PAYLOAD_SIZE (10 MiB): what TOTAL_EXECUTION_PAYLOAD_CHUNKS chunks carry.
+WAGGLE_MAX_PAYLOAD_KIB = 10 * 1024
 DEFAULT_HYBRID_SELECTION = "fraction"
 DEFAULT_HYBRID_RS_SUBNET_FRACTION = 0.0
 DEFAULT_NODES = 128
@@ -163,6 +180,33 @@ def gossipsub_rs_shard_settings(sim: dict) -> tuple[int, int]:
         die("[sim].gossipsub_rs_total_shards must be at most "
             f"{MAX_TOTAL_SHARDS} (reed-solomon over GF(2^8)), got {total}")
     return data, total
+
+
+def waggle_settings(sim: dict) -> dict[str, int]:
+    """Settings for `waggle`, keyed by their [sim] names, mirroring
+    WaggleParams::validate. Waggle keeps no mesh, so no *_mesh_* profile applies.
+    """
+    settings = {}
+    for key, default, minimum in WAGGLE_SETTINGS:
+        reader = _positive_int if minimum == 1 else _nonneg_int
+        settings[key] = reader(sim, key, default)
+    count = settings["waggle_chunk_count"]
+    if count & (count - 1) or count > 256:
+        die("[sim].waggle_chunk_count must be a power of two of at most 256, got "
+            f"{count}")
+    payload_kib = _positive_int(sim, "payload_size_kib", DEFAULT_PAYLOAD_SIZE_KIB)
+    if mode_setting(sim) == "waggle" and payload_kib > WAGGLE_MAX_PAYLOAD_KIB:
+        die(f"[sim].payload_size_kib must be at most {WAGGLE_MAX_PAYLOAD_KIB} "
+            f"(MAX_PAYLOAD_SIZE) in waggle mode, got {payload_kib}")
+    return settings
+
+
+def waggle_args(sim: dict) -> list[str]:
+    """`--waggle-*` flags for every node."""
+    parts: list[str] = []
+    for key, value in waggle_settings(sim).items():
+        parts += [f"--{key.replace('_', '-')}", str(value)]
+    return parts
 
 
 def mesh_settings(sim: dict, profile: str) -> tuple[int, int, int, int]:
@@ -332,13 +376,26 @@ def generate_gml(nodes: list[Node], jitter_ratio: float, packet_loss: float,
 
 
 def wire_peers(nodes: list[Node], peers_per_node: int,
-               rng: random.Random) -> dict[int, list[str]]:
-    out: dict[int, list[str]] = {}
+               rng: random.Random, one_dial_per_pair: bool = False) -> dict[int, list[str]]:
+    """Each node dials `peers_per_node` random peers.
+
+    With `one_dial_per_pair`, a pair that picked each other is dialed only by
+    its lower-index node. The peer graph is unchanged, but no pair holds two
+    connections: `waggle` limits peers to one connection each, like
+    Lighthouse, and two nodes dialing each other at once could each keep a
+    different connection and close the other.
+    """
+    chosen_by: dict[int, list[Node]] = {}
     for node in nodes:
         candidates = [p for p in nodes if p.index != node.index]
-        chosen = rng.sample(candidates, min(peers_per_node, len(candidates)))
-        out[node.index] = [f"/ip4/{p.ip}/udp/{CL_PORT}/quic-v1" for p in chosen]
-    return out
+        chosen_by[node.index] = rng.sample(candidates, min(peers_per_node, len(candidates)))
+    if one_dial_per_pair:
+        picked = {(node, peer.index) for node, chosen in chosen_by.items() for peer in chosen}
+        chosen_by = {node: [peer for peer in chosen
+                            if not (peer.index < node and (peer.index, node) in picked)]
+                     for node, chosen in chosen_by.items()}
+    return {node: [f"/ip4/{p.ip}/udp/{CL_PORT}/quic-v1" for p in chosen]
+            for node, chosen in chosen_by.items()}
 
 
 def dump_peer_ids(seeds: list[int], ec_sim_bin: str, image: str | None) -> list[str] | None:
@@ -407,6 +464,7 @@ def build_args(node: Node, cfg: dict, peers: list[str],
     rs_data, rs_total = gossipsub_rs_shard_settings(sim)
     parts += ["--gossipsub-rs-data-shards", str(rs_data),
               "--gossipsub-rs-total-shards", str(rs_total)]
+    parts += waggle_args(sim)
     if chunked_send_idontwant_setting(sim):
         parts.append("--chunked-send-idontwant")
     if node.is_builder:
@@ -626,7 +684,7 @@ def _generate_run(cfg: dict, out_dir: Path, seed: int,
 
     peer_rng = random.Random(seed + 1)
     peers = wire_peers(nodes, int(cfg["topology"].get("peers_per_node", DEFAULT_PEERS_PER_NODE)),
-                       peer_rng)
+                       peer_rng, one_dial_per_pair=mode_setting(cfg["sim"]) == "waggle")
     (out_dir / "shadow.yaml").write_text(
         generate_shadow_yaml(nodes, cfg, gml_path, peers, ec_sim_bin, peer_list))
 
@@ -699,6 +757,7 @@ def main() -> None:
     gossip_tuning_settings(sim_cfg)
     gossipsub_chunk_count_setting(sim_cfg)
     gossipsub_rs_shard_settings(sim_cfg)
+    waggle_settings(sim_cfg)
     chunked_send_idontwant_setting(sim_cfg)
     _nonneg_int(sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY)
 
@@ -798,6 +857,7 @@ def main() -> None:
               "rlnc_chunks": _positive_int(sim_cfg, "rlnc_chunks", DEFAULT_RLNC_CHUNKS),
               "gossipsub_rs_data_shards": rs_data,
               "gossipsub_rs_total_shards": rs_total,
+              **waggle_settings(sim_cfg),
               "chunked_send_idontwant": chunked_send_idontwant_setting(sim_cfg),
               "chunked_gossip_lazy": _nonneg_int(
                    sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY),

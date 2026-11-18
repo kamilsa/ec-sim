@@ -21,8 +21,9 @@ subset of nodes an additional chunk-subscriber role.
 | `chunk-subnets` | Topics `/ec/payload_chunk_subnet/{i}/1`, one raw chunk per subnet | All chunks, then SHA-256 verification |
 | `hybrid` | Every node: `/ec/payload/1`; selected nodes: all 128 RS column topics | First full payload or any 64 shards; chunk reconstruction re-gossips the full payload |
 | `rlnc` | Custom `/ec-sim/rlnc/1.0.0` push | Rank `N` (default 10) |
+| `waggle` | Waggle `/waggle/1.0`, topic `/ec/waggle_payload/1`, 64 raw chunks with Merkle proofs (Lighthouse EIP-8411) | All chunks, each proven against the payload's Merkle root |
 
-All eight modes are implemented. Flip `[sim].mode` and rerun the same topology
+All nine modes are implemented. Flip `[sim].mode` and rerun the same topology
 to compare time-to-N% reach and bytes sent.
 
 ### Hybrid roles
@@ -99,6 +100,60 @@ This mode completes the 2x2: `gossipsub-chunked` (raw, one topic),
 comparison isolates topic separation and the column comparison isolates coding.
 `[sim].chunked_send_idontwant` additionally enables per-shard IDONTWANT here.
 
+### Waggle
+
+`waggle` reproduces how Lighthouse's EIP-8411 branch (sigp/lighthouse
+`waggle-eip-8411`, 5f71a0896) disseminates execution payloads. It runs the same
+waggle library revision Lighthouse pins — dknopik/waggle `alternate-design`
+f437548, vendored in `patch/waggle` with every source file unchanged and only
+its libp2p dependency switched to ec-sim's fork — and `src/waggle_payload.rs`
+ports Lighthouse's `PayloadDisseminationService`, which decides everything that
+library leaves to the application.
+
+- **Commitment.** The payload is split into `[sim].waggle_chunk_count` (64)
+  contiguous chunks of `ceil(len / 64)` bytes. Their SHA-256 hashes form a
+  depth-6 Merkle tree whose root is `payload_chunks_root`. Each chunk travels
+  as SSZ `{index, chunk, proof}`, snappy compressed, and is checked against
+  that root on first receipt. Payloads are limited to `MAX_PAYLOAD_SIZE`
+  (10 MiB).
+- **No block.** In Lighthouse the root comes with the beacon block, and a node
+  only tracks the payload — announces, pushes, requests and accepts its
+  chunks — once it has the block. No block is simulated: every node knows the
+  root and tracks the payload from the start, as if the block had arrived
+  before the builder publishes the chunks.
+- **Peers.** Waggle has no mesh: every node subscribes on every connection, and
+  every mutually subscribed peer is a candidate, so `[topology].peers_per_node`
+  sets the fan-in. As in Lighthouse, a peer keeps one connection, so the
+  launcher dials each peer pair once in this mode (the peer graph is the same).
+- **Announce.** A node sends its have-bitmap (SSZ `{slot, have, request}`) to
+  all mutual peers when it starts tracking, then coalesced at most every
+  `[sim].waggle_announce_interval_ms` (50), and at once when complete. A peer's
+  first metadata is what marks it as tracking the payload.
+- **Push.** Each newly valid chunk goes to `[sim].waggle_push_peers` (2)
+  tracking peers not known to have it, the one with the shortest send queue
+  first, random among equals; no peer gets more than
+  `[sim].waggle_max_push_share` (2) times its even share,
+  `ceil(64 * 2 * 2 / peers)`. Relays push only for `[sim].waggle_push_phase_ms`
+  (250) after their first chunk; the builder pushes whenever a peer starts
+  tracking.
+- **Pull.** `[sim].waggle_request_delay_ms` (100) after tracking starts,
+  missing chunks are requested rarest first, each from one peer that announced
+  it, at most `[sim].waggle_max_requests_per_peer` (1) outstanding per peer.
+  Requests time out after `[sim].waggle_request_timeout_ms` (500) plus
+  `[sim].waggle_request_timeout_per_byte_us` (16) per chunk byte, and peers
+  with `[sim].waggle_max_unanswered_requests` (1) timed-out requests are not
+  asked. Requested chunks are served at once.
+
+Not ported: slot tracking windows and block lookups for announced payloads
+(the run has one payload, which every node tracks), and peer-manager
+scoring (a misbehaving peer is ignored for the payload and a `waggle_penalty`
+event is emitted). The mode emits `waggle_payload_tracked`,
+`chunk_received` (with `index` and `from`), `waggle_reassembled`, and at the end
+`waggle_stats` (chunks pushed, served, requested, retried, duplicates, send
+queue errors). Waggle bytes are counted per protobuf frame at the channels the
+library hands to the application, and NetVis `wire_send` events are emitted
+when a message is queued, not when it is flushed.
+
 ## Run
 
 ```text
@@ -125,10 +180,11 @@ traces are left in place. The output is `ec-sim.netviz.ndjson` in the output
 directory (`ec-sim-<run_index>.netviz.ndjson` for multiple runs). Load this
 file in NetVis;
 the bundled `ec-sim` decoder animates actual peer-to-peer propagation for all
-eight modes, with reconstruction progress and per-transfer send/arrival times.
+nine modes, with reconstruction progress and per-transfer send/arrival times.
 The Gossipsub trace hook records data messages (including forwarded messages,
 duplicates and partials) after successful stream flush / at stream read;
-RLNC records requests at codec write/read. Times are on Shadow's shared clock
+RLNC records requests at codec write/read; Waggle records every message that
+carries a chunk when it is queued for / received from a peer. Times are on Shadow's shared clock
 with microsecond resolution. Each particle's position between the two endpoints
 is interpolated between observed send and receive times. Unmatched sends and
 receives are not rendered as deliveries; the exporter reports their counts.
