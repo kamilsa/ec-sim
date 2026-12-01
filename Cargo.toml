@@ -38,6 +38,11 @@ ed25519-dalek = "2"
 # EIP-8411 branch runs; vendored with only its libp2p source switched to this
 # fork (see patch/waggle/Cargo.toml).
 waggle = { path = "patch/waggle" }
+# gattaca-com/seacast-rs at 20f5d59: the SEACAST state machine (mode `seacast`)
+# and its gossipsub binding's control strings. No libp2p inside; unmodified.
+seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "20f5d5945c55cb510ee437b6f811ed4d27bb8244" }
+seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "20f5d5945c55cb510ee437b6f811ed4d27bb8244" }
+seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "20f5d5945c55cb510ee437b6f811ed4d27bb8244" }
 async-channel = "2.5"
 bytes = "1"
 snap = "1"

@@ -121,7 +121,7 @@ pub use metrics::Config as MetricsConfig;
 #[cfg(feature = "partial-messages")]
 pub use self::extensions::partial_messages;
 pub use self::{
-    behaviour::{Behaviour, Event, MessageAuthenticity},
+    behaviour::{Behaviour, DelegatedOut, Event, MessageAuthenticity},
     config::{Config, ConfigBuilder, ValidationMode, Version},
     error::{ConfigBuilderError, PublishError, SubscriptionError, ValidationError},
     peer_score::{

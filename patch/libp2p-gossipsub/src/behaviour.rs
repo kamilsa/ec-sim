@@ -74,7 +74,7 @@ use crate::{
     transform::{DataTransform, IdentityTransform},
     types::{
         ControlAction, Extensions, Graft, IDontWant, IHave, IWant, Message, MessageAcceptance,
-        MessageId, PeerDetails, PeerInfo, PeerKind, Prune, RawMessage, RpcOut, Subscription,
+        MessageId, PeerDetails, PeerInfo, PeerKind, Prune, RawMessage, RpcIn, RpcOut, Subscription,
         SubscriptionAction,
     },
 };
@@ -198,6 +198,44 @@ pub enum Event {
         /// The types and amounts of failed messages that are occurring for this peer.
         failed_messages: FailedMessages,
     },
+    /// The parts of one received RPC that belong to the application on its
+    /// delegated topics ([`Behaviour::delegate_topic`]), in the RPC's order:
+    /// the messages, then the IHAVE, IWANT and IDONTWANT entries. The router
+    /// has not deduplicated, cached, forwarded or answered any of them.
+    Delegated {
+        /// The peer that sent the RPC.
+        peer_id: PeerId,
+        /// Messages on delegated topics, signature checked.
+        messages: Vec<RawMessage>,
+        /// IHAVEs on delegated topics, every entry.
+        ihave: Vec<(TopicHash, Vec<MessageId>)>,
+        /// IWANT entries the delegated classifier claims.
+        iwant: Vec<MessageId>,
+        /// IDONTWANT entries the delegated classifier claims.
+        idontwant: Vec<MessageId>,
+    },
+    /// A peer entered (`meshed`) or left our mesh of a delegated topic: by a
+    /// GRAFT or PRUNE either way, the heartbeat, a join, or a disconnect.
+    DelegatedMesh {
+        peer_id: PeerId,
+        topic: TopicHash,
+        meshed: bool,
+    },
+}
+
+/// What an application sends one peer on a delegated topic
+/// ([`Behaviour::send_delegated`]).
+#[derive(Debug, Clone)]
+pub enum DelegatedOut {
+    /// A message, as [`Behaviour::delegated_message`] built it, under the id
+    /// the application gives it.
+    Message { id: MessageId, message: RawMessage },
+    /// An IHAVE on `topic`.
+    IHave { topic: TopicHash, ids: Vec<MessageId> },
+    /// An IWANT; `topic` only attributes its bytes.
+    IWant { topic: TopicHash, ids: Vec<MessageId> },
+    /// An IDONTWANT; `topic` only attributes its bytes.
+    IDontWant { topic: TopicHash, ids: Vec<MessageId> },
 }
 
 /// A data structure for storing configuration for publishing messages. See [`MessageAuthenticity`]
@@ -388,6 +426,14 @@ pub struct Behaviour<D = IdentityTransform, F = AllowAllSubscriptionFilter> {
 
     /// Tracks recently sent `IWANT` messages and checks if peers respond to them.
     gossip_promises: GossipPromises,
+
+    /// Topics the application routes itself ([`Self::delegate_topic`]), each
+    /// with the mesh last reported in [`Event::DelegatedMesh`].
+    delegated: HashMap<TopicHash, BTreeSet<PeerId>>,
+
+    /// Which IWANT and IDONTWANT entries are the delegated topics': those
+    /// name no topic on the wire.
+    delegated_entry: Option<fn(&[u8]) -> bool>,
 }
 
 impl<D, F> Behaviour<D, F>
@@ -504,6 +550,8 @@ where
             #[cfg(feature = "partial-messages")]
             partial_traffic: Default::default(),
             traffic: Default::default(),
+            delegated: HashMap::new(),
+            delegated_entry: None,
         })
     }
 
@@ -798,6 +846,166 @@ where
             }
         }
         sent
+    }
+
+    /// Hands `topic` to the application, which then routes it itself, as a
+    /// SEACAST binding does (`seacast-bindings.md` §4). The router keeps the
+    /// topic's subscriptions, mesh, signing and byte counters, and stops
+    /// short of everything else: a message received on it is not
+    /// deduplicated, cached, forwarded or answered with IDONTWANT, and is
+    /// handed over with its sender in [`Event::Delegated`]; the topic's
+    /// IHAVEs, and the IWANT and IDONTWANT entries `entries` claims, go there
+    /// too, before the IHAVE limits and the message cache see them. The mesh
+    /// changes come as [`Event::DelegatedMesh`]. Sending is the
+    /// application's: [`Self::send_delegated`].
+    ///
+    /// `entries` is one classifier for every delegated topic: an IWANT or
+    /// IDONTWANT entry names no topic on the wire.
+    pub fn delegate_topic(&mut self, topic: impl Into<TopicHash>, entries: fn(&[u8]) -> bool) {
+        self.delegated.entry(topic.into()).or_default();
+        self.delegated_entry = Some(entries);
+    }
+
+    /// Whether `topic` is routed by the application.
+    pub fn is_delegated(&self, topic: &TopicHash) -> bool {
+        self.delegated.contains_key(topic)
+    }
+
+    /// A message of ours on `topic`, signed as [`Self::publish`] signs one,
+    /// for [`Self::send_delegated`]. Nothing is sent.
+    pub fn delegated_message(
+        &mut self,
+        topic: impl Into<TopicHash>,
+        data: Vec<u8>,
+    ) -> Result<RawMessage, PublishError> {
+        let topic = topic.into();
+        let data = self.data_transform.outbound_transform(&topic, data)?;
+        if data.len()
+            > self
+                .config
+                .protocol_config()
+                .max_transmit_size_for_topic(&topic)
+        {
+            return Err(PublishError::MessageTooLarge);
+        }
+        self.build_raw_message(topic, data)
+    }
+
+    /// Queues `out` for `peer_id` on a delegated topic, counted under that
+    /// topic. `false`: the peer is not connected, its queue is full, or the
+    /// topic is not delegated.
+    pub fn send_delegated(&mut self, peer_id: &PeerId, out: DelegatedOut) -> bool {
+        let (topic, rpc) = match out {
+            DelegatedOut::Message { id, message } => {
+                let topic = message.topic.clone();
+                let rpc = RpcOut::Publish {
+                    message_id: id,
+                    message,
+                    timeout: Delay::new(self.config.publish_queue_duration()),
+                };
+                (topic, rpc)
+            }
+            DelegatedOut::IHave { topic, ids } => {
+                let rpc = RpcOut::IHave(IHave {
+                    topic_hash: topic.clone(),
+                    message_ids: ids,
+                });
+                (topic, rpc)
+            }
+            DelegatedOut::IWant { topic, ids } => {
+                (topic, RpcOut::IWant(IWant { message_ids: ids }))
+            }
+            DelegatedOut::IDontWant { topic, ids } => {
+                (topic, RpcOut::IDontWant(IDontWant { message_ids: ids }))
+            }
+        };
+        if !self.delegated.contains_key(&topic) {
+            return false;
+        }
+        self.send_message_for_topic(*peer_id, rpc, &topic)
+    }
+
+    /// RPCs waiting in `peer_id`'s send queue, not yet taken by its
+    /// connection. `None`: not connected.
+    pub fn queued_rpcs(&self, peer_id: &PeerId) -> Option<usize> {
+        self.connected_peers
+            .get(peer_id)
+            .map(|peer| peer.messages.len())
+    }
+
+    /// Reports each change of a delegated topic's mesh since the last call.
+    fn sync_delegated_mesh(&mut self) {
+        for (topic, reported) in self.delegated.iter_mut() {
+            let current = self.mesh.get(topic).cloned().unwrap_or_default();
+            for peer_id in current.difference(reported) {
+                self.events
+                    .push_back(ToSwarm::GenerateEvent(Event::DelegatedMesh {
+                        peer_id: *peer_id,
+                        topic: topic.clone(),
+                        meshed: true,
+                    }));
+            }
+            for peer_id in reported.difference(&current) {
+                self.events
+                    .push_back(ToSwarm::GenerateEvent(Event::DelegatedMesh {
+                        peer_id: *peer_id,
+                        topic: topic.clone(),
+                        meshed: false,
+                    }));
+            }
+            *reported = current;
+        }
+    }
+
+    /// Takes the parts of a received RPC that are the delegated topics' out
+    /// of `rpc` and reports them. The rest is handled as before.
+    fn take_delegated(&mut self, peer_id: PeerId, rpc: &mut RpcIn) {
+        if self.delegated.is_empty() {
+            return;
+        }
+        let is_entry = self.delegated_entry.unwrap_or(|_| false);
+        let (messages, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut rpc.messages)
+            .into_iter()
+            .partition(|m| self.delegated.contains_key(&m.topic));
+        rpc.messages = kept;
+        let mut messages_out = Vec::with_capacity(messages.len());
+        for raw in messages {
+            match self.data_transform.inbound_transform(raw.clone()) {
+                Ok(_) => messages_out.push(raw),
+                Err(e) => tracing::debug!("Invalid delegated message. Transform error: {:?}", e),
+            }
+        }
+        let (mut ihave, mut iwant, mut idontwant) = (Vec::new(), Vec::new(), Vec::new());
+        let delegated = &self.delegated;
+        // Splits `ids` into the delegated entries, moved to `ours`, and the rest.
+        let split = |ids: &mut Vec<MessageId>, ours: &mut Vec<MessageId>| {
+            let (taken, kept): (Vec<_>, Vec<_>) =
+                std::mem::take(ids).into_iter().partition(|id| is_entry(&id.0));
+            ours.extend(taken);
+            *ids = kept;
+            !ids.is_empty()
+        };
+        rpc.control_msgs.retain_mut(|control| match control {
+            ControlAction::IHave(have) if delegated.contains_key(&have.topic_hash) => {
+                ihave.push((have.topic_hash.clone(), std::mem::take(&mut have.message_ids)));
+                false
+            }
+            ControlAction::IWant(want) => split(&mut want.message_ids, &mut iwant),
+            ControlAction::IDontWant(dont) => split(&mut dont.message_ids, &mut idontwant),
+            _ => true,
+        });
+        if messages_out.is_empty() && ihave.is_empty() && iwant.is_empty() && idontwant.is_empty()
+        {
+            return;
+        }
+        self.events
+            .push_back(ToSwarm::GenerateEvent(Event::Delegated {
+                peer_id,
+                messages: messages_out,
+                ihave,
+                iwant,
+                idontwant,
+            }));
     }
 
     /// Get all peers on the topic that have a sufficiently high score to allow publishing.
@@ -3740,6 +3948,12 @@ where
                     return;
                 }
 
+                // The delegated topics' messages and entries go to the
+                // application, before the router's own handling below.
+                #[allow(unused_mut)]
+                let mut rpc = rpc;
+                self.take_delegated(propagation_source, &mut rpc);
+
                 // Handle any invalid messages from this peer
                 if let PeerScoreState::Active(_) = self.peer_score {
                     for (raw_message, validation_error) in invalid_messages {
@@ -3891,6 +4105,12 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        // Mesh changes of a delegated topic, from whatever made them since the
+        // last poll: a GRAFT or PRUNE, the heartbeat, a join, a disconnect.
+        if !self.delegated.is_empty() {
+            self.sync_delegated_mesh();
+        }
+
         if let Some(event) = self.events.pop_front() {
             return Poll::Ready(event);
         }

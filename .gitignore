@@ -26,3 +26,6 @@ __pycache__/
 
 # Local agent plans
 .junie/
+
+# Networks exported by scripts/leansim_network.py (rebuild them; ~13 MB each)
+networks/

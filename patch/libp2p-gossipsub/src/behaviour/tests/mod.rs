@@ -31,6 +31,7 @@
 //! - Event helpers: [`count_control_msgs`], [`flush_events`]
 
 mod explicit_peers;
+mod delegated;
 mod floodsub;
 mod gossip;
 mod graft_prune;

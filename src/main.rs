@@ -13,6 +13,7 @@ mod gossipsub_chunks;
 mod payload_chunks;
 mod rlnc;
 mod rlnc_proto;
+mod seacast;
 mod waggle_payload;
 
 use crate::chunk_signing::DEFAULT_CHUNK_SIGNATURE_SIZE;
@@ -28,7 +29,7 @@ use crate::network::{
     build_swarm, chunk_subnet_from_topic, chunk_subnet_topic, column_from_topic, column_topic,
     content_message_id_for, dial_peers, gossip_byte_totals, keypair_from_seed,
     mesh_peer_count, payload_chunk_topic, payload_chunked_topic, payload_rs_topic, payload_topic,
-    subscribe_partial, GossipTuning, MeshTuning,
+    seacast_topic, subscribe_partial, GossipTuning, MeshTuning,
     SimBehaviour, SimBehaviourEvent, MAX_CHUNK_SUBNETS, NUM_COLUMNS, TOPIC_WAGGLE_PAYLOAD,
 };
 use crate::payload_chunks::{
@@ -37,6 +38,7 @@ use crate::payload_chunks::{
 };
 use crate::rlnc::{encode_source, recode, verify_packet, Decoder, Packet, WirePacket};
 use crate::rlnc_proto::RlncAck;
+use crate::seacast::{SeacastHost, MAX_PAYLOAD as SEACAST_MAX_PAYLOAD};
 use crate::waggle_payload::{
     build_payload_chunks, waggle_config, NewPayload, ServiceEvent, ServiceMessage, WaggleHandle,
     WaggleParams, WaggleService, WaggleStats, MAX_PAYLOAD_SIZE,
@@ -74,6 +76,8 @@ enum Mode {
     Rlnc,
     /// Lighthouse's EIP-8411 payload dissemination over waggle.
     Waggle,
+    /// SEACAST tier 4 broadcast (gattaca-com/seacast-rs) on gossipsub.
+    Seacast,
 }
 
 impl std::fmt::Display for Mode {
@@ -88,6 +92,7 @@ impl std::fmt::Display for Mode {
             Mode::Hybrid => "hybrid",
             Mode::Rlnc => "rlnc",
             Mode::Waggle => "waggle",
+            Mode::Seacast => "seacast",
         })
     }
 }
@@ -295,6 +300,27 @@ struct Cli {
     #[arg(long, default_value_t = 2)]
     gossipsub_rs_mesh_outbound_min: usize,
 
+    /// SEACAST chunk-topic mesh target size (`D`); the push relation.
+    #[arg(long, default_value_t = 8)]
+    seacast_mesh_n: usize,
+
+    /// SEACAST chunk-topic mesh low-water mark (`D_low`, seacast-lite `F_LO`).
+    #[arg(long, default_value_t = 6)]
+    seacast_mesh_n_low: usize,
+
+    /// SEACAST chunk-topic mesh high-water mark (`D_high`, seacast-lite `F_HI`).
+    #[arg(long, default_value_t = 12)]
+    seacast_mesh_n_high: usize,
+
+    /// SEACAST chunk-topic mesh minimum outbound peers (`D_out`).
+    #[arg(long, default_value_t = 3)]
+    seacast_mesh_outbound_min: usize,
+
+    /// This host's uplink in bits per second (`seacast`: `NodeConfig::uplink_bps`,
+    /// which sizes the byte window and picks `R_FAST` and striped publishing).
+    #[arg(long, default_value_t = 25_000_000)]
+    uplink_bps: u64,
+
     /// `gossipsub-rs`: systematic shards a payload is split into.
     #[arg(long, default_value_t = PAYLOAD_DATA_SHARDS, value_parser = parse_positive_usize)]
     gossipsub_rs_data_shards: usize,
@@ -420,6 +446,12 @@ fn gossip_tuning(cli: &Cli) -> GossipTuning {
             mesh_n_high: cli.gossipsub_rs_mesh_n_high,
             mesh_outbound_min: cli.gossipsub_rs_mesh_outbound_min,
         },
+        seacast: MeshTuning {
+            mesh_n: cli.seacast_mesh_n,
+            mesh_n_low: cli.seacast_mesh_n_low,
+            mesh_n_high: cli.seacast_mesh_n_high,
+            mesh_outbound_min: cli.seacast_mesh_outbound_min,
+        },
         // Only chunk-subnets runs configure these topics; other modes would pay
         // for per-topic mesh entries they never subscribe to.
         chunk_subnet_count: if cli.mode == Mode::ChunkSubnets {
@@ -515,6 +547,7 @@ fn mesh_topic(mode: Mode) -> libp2p::gossipsub::IdentTopic {
         Mode::ChunkSubnets => chunk_subnet_topic(0),
         Mode::GossipsubRs => payload_rs_topic(),
         Mode::Hybrid => payload_topic(),
+        Mode::Seacast => seacast_topic(),
         _ => payload_topic(),
     }
 }
@@ -530,6 +563,7 @@ fn primary_mesh_tuning(mode: Mode, tuning: &GossipTuning) -> MeshTuning {
         Mode::ChunkSubnets => tuning.chunk_subnet,
         Mode::GossipsubRs => tuning.gossipsub_rs,
         Mode::GossipsubChunked => tuning.chunked,
+        Mode::Seacast => tuning.seacast,
         _ => tuning.execution,
     }
 }
@@ -1262,11 +1296,17 @@ enum ModeState {
     Rlnc(Box<RlncState>),
     /// `waggle`: the handle to the dissemination service.
     Waggle(Box<WaggleNode>),
+    /// `seacast`: the SEACAST node and its gossipsub host.
+    Seacast(Box<SeacastHost>),
 }
 
 /// `waggle` takes the node of the service started on the swarm's topic
-/// receiver; other modes take `None`.
-fn build_mode_state(cli: &Cli, waggle: Option<WaggleNode>) -> ModeState {
+/// receiver, `seacast` its host; other modes take `None`.
+fn build_mode_state(
+    cli: &Cli,
+    waggle: Option<WaggleNode>,
+    seacast: Option<SeacastHost>,
+) -> ModeState {
     match cli.mode {
         Mode::RsPartial => ModeState::RsPartial(RsPartialState {
             assembler: PayloadChunkAssembler::new(4),
@@ -1289,6 +1329,7 @@ fn build_mode_state(cli: &Cli, waggle: Option<WaggleNode>) -> ModeState {
             cli.seed,
         ))),
         Mode::Waggle => ModeState::Waggle(Box::new(waggle.expect("waggle service is started"))),
+        Mode::Seacast => ModeState::Seacast(Box::new(seacast.expect("seacast host is built"))),
         // Covers rs-subnets and the hybrid chunk-subscriber role; a hybrid node
         // without that role only ever sees full payload gossip.
         _ if chunk_subscriber(cli.mode, cli.rs_subnet_subscriber) => {
@@ -1348,6 +1389,22 @@ fn publish_payload(
                 mark_reconstructed(reconstructed, payload);
             }
         }
+        Mode::Seacast => {
+            if let ModeState::Seacast(seacast) = state {
+                let shape = seacast.shape();
+                seacast.publish(swarm);
+                event!(
+                    "payload_published",
+                    bytes = payload.len(),
+                    hash = payload_hash(payload),
+                    k = shape.k,
+                    n = shape.n,
+                    group = hex_bytes(&seacast.group().key)
+                );
+                let _ = seacast.take_delivered();
+                mark_reconstructed(reconstructed, payload);
+            }
+        }
         Mode::Gossipsub | Mode::Hybrid => {
             publish_gossipsub(swarm, payload);
             mark_reconstructed(reconstructed, payload);
@@ -1364,6 +1421,35 @@ fn handle_swarm_event(
     state: &mut ModeState,
 ) {
     match event {
+        // Mode `seacast`: the delegated chunk topic and its peers.
+        SwarmEvent::Behaviour(SimBehaviourEvent::Gossipsub(event))
+            if matches!(state, ModeState::Seacast(_)) =>
+        {
+            if let ModeState::Seacast(seacast) = state {
+                seacast.on_gossipsub(swarm, event);
+                if let Some(payload) = seacast.take_delivered() {
+                    mark_reconstructed(reconstructed, &payload);
+                }
+            }
+        }
+        SwarmEvent::ConnectionEstablished { peer_id, num_established, .. }
+            if matches!(state, ModeState::Seacast(_)) =>
+        {
+            if let ModeState::Seacast(seacast) = state {
+                if num_established.get() == 1 {
+                    seacast.connect(swarm, peer_id);
+                }
+            }
+        }
+        SwarmEvent::ConnectionClosed { peer_id, num_established, .. }
+            if matches!(state, ModeState::Seacast(_)) =>
+        {
+            if let ModeState::Seacast(seacast) = state {
+                if num_established == 0 {
+                    seacast.disconnect(swarm, peer_id);
+                }
+            }
+        }
         SwarmEvent::Behaviour(SimBehaviourEvent::Gossipsub(gossipsub::Event::Message {
             message,
             ..
@@ -1534,6 +1620,17 @@ async fn next_service_event(events: &mut Option<ServiceEvents>) -> Option<Servic
     }
 }
 
+/// Resolves when mode `seacast` is next due; never in other modes.
+async fn seacast_wake(state: &ModeState) {
+    match state {
+        ModeState::Seacast(seacast) => match seacast.next_wake() {
+            Some(at) => time::sleep_until(at).await,
+            None => std::future::pending().await,
+        },
+        _ => std::future::pending().await,
+    }
+}
+
 struct RlncState {
     n: usize,
     fanout: usize,
@@ -1677,6 +1774,32 @@ fn finish(swarm: &Swarm<SimBehaviour>, reconstructed: bool, state: &ModeState) {
         rx += waggle.stats.rx();
         waggle.stats.emit();
     }
+    // SEACAST's bytes are in the gossipsub counters; this splits its topic's.
+    if let ModeState::Seacast(seacast) = state {
+        let s = &seacast.stats;
+        let [data, ihave, iwant, idontwant, other] = seacast.topic_tx(swarm);
+        event!(
+            "seacast_stats",
+            chunks_rx = s.chunks_rx,
+            chunks_rx_new = s.chunks_rx_new,
+            chunks_rx_dup = s.chunks_rx_dup,
+            pushes_tx = s.pushes_tx,
+            answers_tx = s.answers_tx,
+            offers_tx_mesh = s.offers_tx_mesh,
+            offers_tx_gossip = s.offers_tx_gossip,
+            offer_bytes_gossip = s.offer_bytes_gossip,
+            wants_tx = s.wants_tx,
+            holdings_tx = s.holdings_tx,
+            rebuilt = s.rebuilt,
+            queue_waits = s.queue_waits,
+            penalties = seacast.penalties(),
+            tx_data = data,
+            tx_ihave = ihave,
+            tx_iwant = iwant,
+            tx_idontwant = idontwant,
+            tx_other = other
+        );
+    }
     event!("bytes", tx = tx, rx = rx);
     event!("run_end", reconstructed = reconstructed);
 }
@@ -1712,8 +1835,18 @@ async fn main() {
             | Mode::Hybrid
             | Mode::Rlnc
             | Mode::Waggle
+            | Mode::Seacast
     ) {
         eprintln!("error: mode {} is not implemented yet", cli.mode);
+        std::process::exit(1);
+    }
+
+    if cli.mode == Mode::Seacast && cli.payload_size_kib.saturating_mul(1024) > SEACAST_MAX_PAYLOAD
+    {
+        eprintln!(
+            "error: seacast payloads are at most one coded group ({SEACAST_MAX_PAYLOAD} bytes), got {} KiB",
+            cli.payload_size_kib
+        );
         std::process::exit(1);
     }
 
@@ -1849,6 +1982,13 @@ async fn main() {
                 .subscribe(&topic)
                 .expect("subscribe to payload topic");
         }
+        Mode::Seacast => {
+            // Delegated before the subscription, so no message of the topic
+            // is ever routed by gossipsub itself.
+            let gossipsub = &mut swarm.behaviour_mut().gossipsub;
+            gossipsub.delegate_topic(topic.hash(), seacast_gossipsub::is_seacast);
+            gossipsub.subscribe(&topic).expect("subscribe to seacast topic");
+        }
     }
     info!(topic = %topic, "subscribed");
     if cli.mode == Mode::Waggle {
@@ -1857,7 +1997,7 @@ async fn main() {
 
     dial_peers(&mut swarm, &cli.peers);
 
-    let payload_seed = if cli.mode == Mode::Waggle {
+    let payload_seed = if matches!(cli.mode, Mode::Waggle | Mode::Seacast) {
         WAGGLE_PAYLOAD_SEED
     } else {
         cli.seed
@@ -1873,7 +2013,11 @@ async fn main() {
         node.track(&payload, false);
         node
     });
-    let mut mode_state = build_mode_state(&cli, waggle_node);
+    // `seacast`: every node builds the run's one group from the shared payload,
+    // as if its block had arrived, and only the builder publishes it.
+    let seacast_host = (cli.mode == Mode::Seacast)
+        .then(|| SeacastHost::new(topic.hash(), &payload, cli.uplink_bps as f64, cli.seed));
+    let mut mode_state = build_mode_state(&cli, waggle_node, seacast_host);
 
     let start = Instant::now();
     let warmup_min = Duration::from_secs(cli.warmup_secs);
@@ -1899,6 +2043,15 @@ async fn main() {
                     cli.chunked_send_idontwant,
                     &mut mode_state,
                 );
+            }
+            // `seacast`: the node's timers, and writers whose queue was full.
+            _ = seacast_wake(&mode_state) => {
+                if let ModeState::Seacast(seacast) = &mut mode_state {
+                    seacast.on_wake(&mut swarm);
+                    if let Some(payload) = seacast.take_delivered() {
+                        mark_reconstructed(&mut reconstructed, &payload);
+                    }
+                }
             }
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -2106,7 +2259,7 @@ mod tests {
             "48",
         ])
         .unwrap();
-        match build_mode_state(&cli, None) {
+        match build_mode_state(&cli, None, None) {
             ModeState::GossipsubRs(state) => {
                 assert_eq!(state.shards.len(), 48);
                 assert_eq!(state.params.data, 32);

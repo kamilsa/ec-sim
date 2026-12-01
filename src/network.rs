@@ -30,6 +30,9 @@ pub const TOPIC_PAYLOAD_RS: &str = "/ec/payload_rs/1";
 /// `/eth2/{fork_digest}/execution_payload/ssz_snappy` waggle topic.
 pub const TOPIC_WAGGLE_PAYLOAD: &str = "/ec/waggle_payload/1";
 
+/// SEACAST's chunk topic (mode `seacast`), routed by the mode itself.
+pub const TOPIC_SEACAST: &str = "/ec/payload_seacast/1";
+
 /// Number of column subnets (one gossipsub topic per RS shard).
 pub const NUM_COLUMNS: usize = 128;
 
@@ -57,6 +60,11 @@ pub fn payload_chunked_topic() -> IdentTopic {
 /// Gossipsub topic carrying every RS shard on one mesh (mode `gossipsub-rs`).
 pub fn payload_rs_topic() -> IdentTopic {
     IdentTopic::new(TOPIC_PAYLOAD_RS)
+}
+
+/// SEACAST's chunk topic (mode `seacast`).
+pub fn seacast_topic() -> IdentTopic {
+    IdentTopic::new(TOPIC_SEACAST)
 }
 
 /// Gossipsub topic for column subnet `column` (mode `rs-subnets`).
@@ -162,6 +170,8 @@ pub struct GossipTuning {
     pub chunk_subnet: MeshTuning,
     /// Mesh degrees for the single-topic RS shard topic.
     pub gossipsub_rs: MeshTuning,
+    /// Mesh degrees for SEACAST's chunk topic: its push relation.
+    pub seacast: MeshTuning,
     /// Number of chunk subnet topics to configure. Only `chunk-subnets` runs set
     /// this; other modes leave it at zero so they do not pay for unused
     /// per-topic mesh entries.
@@ -180,6 +190,7 @@ impl Default for GossipTuning {
             chunked: MeshTuning::default(),
             chunk_subnet: MeshTuning::default(),
             gossipsub_rs: MeshTuning::default(),
+            seacast: MeshTuning::default(),
             chunk_subnet_count: 0,
         }
     }
@@ -218,6 +229,7 @@ impl GossipTuning {
         Self::validate_mesh_tuple(self.chunked, "chunked")?;
         Self::validate_mesh_tuple(self.chunk_subnet, "chunk_subnet")?;
         Self::validate_mesh_tuple(self.gossipsub_rs, "gossipsub_rs")?;
+        Self::validate_mesh_tuple(self.seacast, "seacast")?;
         if self.chunk_subnet_count > MAX_CHUNK_SUBNETS {
             return Err(format!(
                 "chunk subnet count must be at most {MAX_CHUNK_SUBNETS}, got {}",
@@ -279,6 +291,7 @@ fn gossipsub_config(tuning: &GossipTuning) -> gossipsub::Config {
     configure_topic_mesh(&mut builder, payload_chunk_topic().hash(), tuning.partial);
     configure_topic_mesh(&mut builder, payload_chunked_topic().hash(), tuning.chunked);
     configure_topic_mesh(&mut builder, payload_rs_topic().hash(), tuning.gossipsub_rs);
+    configure_topic_mesh(&mut builder, seacast_topic().hash(), tuning.seacast);
     for column in 0..NUM_COLUMNS {
         configure_topic_mesh(&mut builder, column_topic(column).hash(), tuning.subnet);
     }

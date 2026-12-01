@@ -321,6 +321,93 @@ class WaggleSettingsTests(unittest.TestCase):
         self.assertGreater(len(both), len(once))
 
 
+class SeacastSettingsTests(unittest.TestCase):
+    def test_seacast_mode_emits_its_mesh_and_each_hosts_uplink(self) -> None:
+        node = nodes(1)[0]
+        node.bandwidth_up = "1 Gbit"
+        args = shadow_sim.build_args(node, {"sim": {"mode": "seacast", "seed": 42}}, [])
+        self.assertIn("--mode seacast", args)
+        # seacast-lite's F_LO 6 / D_OUT 8 / F_HI 12 unless set.
+        self.assertIn("--seacast-mesh-n 8 --seacast-mesh-n-low 6 --seacast-mesh-n-high 12 "
+                      "--seacast-mesh-outbound-min 3", args)
+        self.assertIn("--uplink-bps 1000000000", args)
+        node.bandwidth_up = "25 Mbit"
+        args = shadow_sim.build_args(node, {"sim": {
+            "mode": "seacast", "seed": 42, "seacast_mesh_n_low": 4}}, [])
+        self.assertIn("--seacast-mesh-n-low 4", args)
+        self.assertIn("--uplink-bps 25000000", args)
+
+    def test_bandwidth_strings_and_the_payload_bound(self) -> None:
+        self.assertEqual(shadow_sim.bandwidth_bps("50 Mbit"), 50_000_000)
+        self.assertEqual(shadow_sim.bandwidth_bps("2.5 Gbit"), 2_500_000_000)
+        with self.assertRaises(SystemExit):
+            shadow_sim.bandwidth_bps("fast")
+        with self.assertRaises(SystemExit):
+            shadow_sim.build_args(nodes(1)[0], {"sim": {
+                "mode": "seacast", "seed": 1, "payload_size_kib": 4096}}, [])
+
+
+class ImportedNetworkTests(unittest.TestCase):
+    """`[network].import_dir`: a network made by scripts/leansim_network.py."""
+
+    HOSTS = [
+        {"id": 0, "country": "germany", "supernode": False, "uplink_mbps": 50,
+         "downlink_mbps": 100, "validators": 0, "dials": [1, 2]},
+        {"id": 1, "country": "japan", "supernode": True, "uplink_mbps": 1000,
+         "downlink_mbps": 1000, "validators": 30, "dials": [2]},
+        {"id": 2, "country": "france", "supernode": False, "uplink_mbps": 50,
+         "downlink_mbps": 100, "validators": 1, "dials": []},
+    ]
+
+    def write_network(self, root: Path, seed: int) -> Path:
+        net = root / f"net-s{seed}"
+        net.mkdir()
+        (net / "network.json").write_text(shadow_sim.json.dumps(
+            {"source": {"seed": seed}, "edges": 3, "hosts": self.HOSTS}))
+        (net / "topology.gml").write_text("graph [\n]\n")
+        return net
+
+    def test_hosts_peers_and_gml_come_from_the_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_network(root, 42)
+            out = root / "out"
+            out.mkdir()
+            cfg = {"sim": {"mode": "seacast", "seed": 42},
+                   "network": {"import_dir": str(root / "net-s{seed}")}}
+            with mock.patch.object(shadow_sim, "write_peers_json", return_value=None):
+                n, meta = shadow_sim._generate_run(cfg, out, 42, "/bin/ec-sim")
+            self.assertEqual(n, 3)
+            self.assertEqual((out / "topology.gml").read_text(), "graph [\n]\n")
+            yaml = (out / "shadow.yaml").read_text()
+            # Host 0 dials hosts 1 and 2 once; host 2 dials nobody.
+            node0 = yaml.split("  node000:")[1].split("  node001:")[0]
+            self.assertIn("--peer /ip4/11.0.0.2/udp/9000/quic-v1 --peer /ip4/11.0.0.3/udp/9000/quic-v1", node0)
+            node2 = yaml.split("  node002:")[1]
+            self.assertNotIn("--peer", node2)
+            self.assertIn('bandwidth_up: "1000 Mbit"', yaml.split("  node001:")[1])
+            self.assertIn("--uplink-bps 1000000000", yaml.split("  node001:")[1])
+            # Exactly one builder, and only a validator host can be it.
+            self.assertEqual(yaml.count("--builder"), 1)
+            self.assertNotIn("--builder", node0)
+            self.assertIn(meta["builder"], ("node001", "node002"))
+            bw = shadow_sim.json.loads((out / "bandwidths.json").read_text())
+            self.assertTrue(bw["node001"]["supernode"])
+
+    def test_the_builder_is_stake_weighted_and_seeded(self) -> None:
+        picks = [shadow_sim.imported_builder(self.HOSTS, seed) for seed in range(400)]
+        self.assertEqual(set(picks), {1, 2})
+        # 30 validators against 1: host 1 is picked about 30 times as often.
+        self.assertGreater(picks.count(1), 10 * picks.count(2))
+        self.assertEqual(shadow_sim.imported_builder(self.HOSTS, 7),
+                         shadow_sim.imported_builder(self.HOSTS, 7))
+
+    def test_a_missing_import_is_an_error(self) -> None:
+        with self.assertRaises(SystemExit):
+            shadow_sim.imported_network_dir({"network": {"import_dir": "/nonexistent/{seed}"}}, 1)
+        self.assertIsNone(shadow_sim.imported_network_dir({"network": {}}, 1))
+
+
 class NetvizTraceFlagTests(unittest.TestCase):
     def test_export_requires_flag_and_preserves_trace_names_per_run(self) -> None:
         cases = [

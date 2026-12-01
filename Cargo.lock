@@ -608,6 +608,9 @@ dependencies = [
  "libp2p",
  "rand 0.10.2",
  "reed-solomon-erasure",
+ "seacast-codec",
+ "seacast-core",
+ "seacast-gossipsub",
  "serde",
  "serde_json",
  "sha2",
@@ -862,6 +865,15 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "fxhash"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
+dependencies = [
+ "byteorder",
 ]
 
 [[package]]
@@ -2792,6 +2804,31 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seacast-codec"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=20f5d5945c55cb510ee437b6f811ed4d27bb8244#20f5d5945c55cb510ee437b6f811ed4d27bb8244"
+dependencies = [
+ "seacast-core",
+]
+
+[[package]]
+name = "seacast-core"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=20f5d5945c55cb510ee437b6f811ed4d27bb8244#20f5d5945c55cb510ee437b6f811ed4d27bb8244"
+dependencies = [
+ "fxhash",
+]
+
+[[package]]
+name = "seacast-gossipsub"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=20f5d5945c55cb510ee437b6f811ed4d27bb8244#20f5d5945c55cb510ee437b6f811ed4d27bb8244"
+dependencies = [
+ "seacast-codec",
+ "seacast-core",
+]
 
 [[package]]
 name = "semver"

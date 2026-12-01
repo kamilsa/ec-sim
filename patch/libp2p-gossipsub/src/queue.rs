@@ -138,6 +138,11 @@ impl Queue {
         true
     }
 
+    /// Returns the number of RPCs waiting in all three queues.
+    pub(crate) fn len(&self) -> usize {
+        self.priority.len() + self.control.len() + self.non_priority.len()
+    }
+
     /// Returns the length of the priority queue.
     #[cfg(feature = "metrics")]
     pub(crate) fn priority_len(&self) -> usize {
@@ -269,7 +274,6 @@ impl Shared {
     }
 
     /// Returns the length of the queue.
-    #[cfg(feature = "metrics")]
     pub(crate) fn len(&self) -> usize {
         let guard = self.inner.lock().expect("lock to not be poisoned");
         guard.queue.len()

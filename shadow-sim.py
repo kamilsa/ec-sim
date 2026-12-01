@@ -45,13 +45,14 @@ EC_SIM_BIN_DOCKER = "/opt/ecsim/ec-sim"
 EC_SIM_BIN_NATIVE = str(REPO_ROOT / "target" / "release" / "ec-sim")
 
 MODES = {"gossipsub", "gossipsub-chunked", "gossipsub-rs", "rs-partial", "rs-subnets",
-         "chunk-subnets", "hybrid", "rlnc", "waggle"}
+         "chunk-subnets", "hybrid", "rlnc", "waggle", "seacast"}
 HYBRID_SELECTIONS = {"fraction", "supernodes"}
 DEFAULT_MODE = "gossipsub"
 DEFAULT_FLOOD_PUBLISH = False
 DEFAULT_GOSSIP_LAZY = 0
 DEFAULT_GOSSIP_FACTOR = 0.0
-MESH_PROFILES = ("execution", "chunked", "subnet", "partial", "chunk_subnet", "gossipsub_rs")
+MESH_PROFILES = ("execution", "chunked", "subnet", "partial", "chunk_subnet", "gossipsub_rs",
+                 "seacast")
 # Chunk subnets each get their own per-topic mesh entry; keep in sync with
 # MAX_CHUNK_SUBNETS in src/network.rs.
 MAX_CHUNK_SUBNETS = 512
@@ -65,6 +66,11 @@ DEFAULT_MESH_N = 8
 DEFAULT_MESH_N_LOW = 6
 DEFAULT_MESH_N_HIGH = 12
 DEFAULT_MESH_OUTBOUND_MIN = 2
+# `seacast`: the push relation's mesh, seacast-lite's F_LO 6 / D_OUT 8 / F_HI 12
+# (keep in sync with the --seacast-mesh-* defaults in src/main.rs).
+SEACAST_MESH_DEFAULTS = (8, 6, 12, 3)
+# `seacast`: one coded group of at most 256 chunks of 16 KiB (MAX_CODED_BODY).
+SEACAST_MAX_PAYLOAD_KIB = 2 * 1024
 DEFAULT_PAYLOAD_SIZE_KIB = 256
 DEFAULT_WARMUP_SECS = 15
 DEFAULT_OBSERVE_SECS = 20
@@ -274,10 +280,12 @@ def mesh_settings(sim: dict, profile: str) -> tuple[int, int, int, int]:
         return value
 
     prefix = f"{profile}_mesh"
-    mesh_n = _count(f"{prefix}_n", DEFAULT_MESH_N)
-    low = _count(f"{prefix}_n_low", DEFAULT_MESH_N_LOW)
-    high = _count(f"{prefix}_n_high", DEFAULT_MESH_N_HIGH)
-    outbound = _count(f"{prefix}_outbound_min", DEFAULT_MESH_OUTBOUND_MIN)
+    defaults = SEACAST_MESH_DEFAULTS if profile == "seacast" else (
+        DEFAULT_MESH_N, DEFAULT_MESH_N_LOW, DEFAULT_MESH_N_HIGH, DEFAULT_MESH_OUTBOUND_MIN)
+    mesh_n = _count(f"{prefix}_n", defaults[0])
+    low = _count(f"{prefix}_n_low", defaults[1])
+    high = _count(f"{prefix}_n_high", defaults[2])
+    outbound = _count(f"{prefix}_outbound_min", defaults[3])
 
     if not (outbound <= low <= mesh_n <= high):
         die(f"[sim] {profile} mesh parameters must satisfy {prefix}_outbound_min <= "
@@ -496,6 +504,10 @@ def build_args(node: Node, cfg: dict, peers: list[str],
                peer_list: Path | None = None) -> str:
     sim = cfg["sim"]
     seed = int(sim["seed"]) + node.index
+    payload_kib = _positive_int(sim, "payload_size_kib", DEFAULT_PAYLOAD_SIZE_KIB)
+    if mode_setting(sim) == "seacast" and payload_kib > SEACAST_MAX_PAYLOAD_KIB:
+        die(f"[sim].payload_size_kib must be at most {SEACAST_MAX_PAYLOAD_KIB} in seacast "
+            f"mode (one coded group), got {payload_kib}")
     parts: list[str] = [
         "--mode", mode_setting(sim),
         "--seed", str(seed),
@@ -541,7 +553,22 @@ def build_args(node: Node, cfg: dict, peers: list[str],
                   f"--{flag}-mesh-outbound-min", str(mesh_outbound)]
     for p in peers:
         parts += ["--peer", p]
+    if node.bandwidth_up:
+        parts += ["--uplink-bps", str(bandwidth_bps(node.bandwidth_up))]
     return " ".join(parts)
+
+
+_BANDWIDTH_UNITS = {"bit": 1, "kbit": 10**3, "mbit": 10**6, "gbit": 10**9,
+                    "kilobit": 10**3, "megabit": 10**6, "gigabit": 10**9}
+
+
+def bandwidth_bps(value: str) -> int:
+    """A Shadow bandwidth string ("25 Mbit", "1 Gbit") in bits per second."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]+)\s*", value)
+    if match is None or match.group(2).lower() not in _BANDWIDTH_UNITS:
+        die(f"cannot read bandwidth {value!r}; use e.g. \"25 Mbit\" or \"1 Gbit\"")
+        raise AssertionError("unreachable")
+    return int(float(match.group(1)) * _BANDWIDTH_UNITS[match.group(2).lower()])
 
 
 def generate_shadow_yaml(nodes: list[Node], cfg: dict, gml_path: Path,
@@ -611,17 +638,23 @@ def cargo_build_release() -> None:
     subprocess.run(["cargo", "build", "--release"], cwd=REPO_ROOT, check=True)
 
 
-def native_run_shadow(out_dir: Path) -> None:
+def native_run_shadow(out_dir: Path, run_cfg: dict | None = None) -> None:
     if shutil.which("shadow") is None:
         die("`shadow` not found in PATH. Install Shadow (https://shadow.github.io/) "
             'or use the Docker runner ([run].runner = "docker").')
     shadow_data = out_dir / "shadow.data"
     shadow_yaml = out_dir / "shadow.yaml"
-    log("running Shadow natively...")
-    subprocess.run(
-        ["shadow", "-d", str(shadow_data), "--progress", "true", str(shadow_yaml)],
-        cwd=out_dir, check=True,
-    )
+    command = ["shadow", "-d", str(shadow_data), "--progress", "true"]
+    run_cfg = run_cfg or {}
+    # [run].parallelism: Shadow worker threads (default: Shadow's own choice).
+    # [run].cpu_pinning = false keeps Shadow from pinning workers to the
+    # lowest-numbered cores, so a taskset mask decides where it runs.
+    if "parallelism" in run_cfg:
+        command += ["--parallelism", str(int(run_cfg["parallelism"]))]
+    if run_cfg.get("cpu_pinning", True) is False:
+        command += ["--use-cpu-pinning", "false"]
+    log(f"running Shadow natively: {' '.join(command)}")
+    subprocess.run(command + [str(shadow_yaml)], cwd=out_dir, check=True)
 
 
 def docker_run_shadow(image: str, out_dir: Path) -> None:
@@ -683,9 +716,101 @@ def summarize(out_dir: Path) -> None:
     log("────────────────────────────────────────────────────────────")
 
 
+def imported_network_dir(cfg: dict, seed: int) -> Path | None:
+    """`[network].import_dir`: a network exported by scripts/leansim_network.py.
+
+    `{seed}` in the path is replaced by the run's seed, so one config can run
+    several seeds of the same network.
+    """
+    raw = cfg.get("network", {}).get("import_dir")
+    if raw is None:
+        return None
+    path = Path(str(raw).replace("{seed}", str(seed))).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    for name in ("network.json", "topology.gml"):
+        if not (path / name).is_file():
+            die(f"[network].import_dir: {path / name} not found "
+                "(make it with scripts/leansim_network.py)")
+    return path
+
+
+def imported_builder(hosts: list[dict], seed: int) -> int:
+    """The publishing host: a validator host drawn with probability
+    proportional to its validator count (stake-weighted), seeded by the run.
+    """
+    weighted = [(h["id"], h["validators"]) for h in hosts if h["validators"] > 0]
+    if not weighted:
+        die("the imported network has no validator hosts to publish from")
+    rng = random.Random(f"ec-sim builder {seed}")
+    ids, weights = zip(*weighted)
+    return rng.choices(ids, weights=weights, k=1)[0]
+
+
+def _generate_imported_run(cfg: dict, out_dir: Path, seed: int, network_dir: Path,
+                           ec_sim_bin: str, image: str | None) -> tuple[int, dict]:
+    """A run on an imported network: its hosts, bandwidth, latency graph and
+    peer graph as exported, each undirected peer pair dialed once.
+
+    `[topology]`, `[network].regions` and the bandwidth keys are not used.
+    The builder is a stake-weighted validator host (`imported_builder`).
+    """
+    network = json.loads((network_dir / "network.json").read_text())
+    hosts = network["hosts"]
+    if [h["id"] for h in hosts] != list(range(len(hosts))):
+        die(f"{network_dir}/network.json: host ids must be 0..n-1 in order")
+    builder = imported_builder(hosts, seed)
+    width = max(3, len(str(len(hosts) - 1)))
+    base = ipaddress.ip_address("11.0.0.1")
+    nodes = []
+    for h in hosts:
+        node = Node(h["id"], f"node{h['id']:0{width}d}", is_builder=h["id"] == builder)
+        node.ip = str(base + h["id"])
+        node.region = h["country"] or ""
+        node.is_supernode = bool(h["supernode"])
+        node.bandwidth_up = f"{h['uplink_mbps']} Mbit"
+        node.bandwidth_down = f"{h['downlink_mbps']} Mbit"
+        nodes.append(node)
+
+    gml_path = out_dir / "topology.gml"
+    shutil.copyfile(network_dir / "topology.gml", gml_path)
+    (out_dir / "regions.json").write_text(
+        json.dumps({node.name: node.region for node in nodes}, indent=2))
+    (out_dir / "bandwidths.json").write_text(json.dumps({
+        node.name: {"up": node.bandwidth_up, "down": node.bandwidth_down,
+                    "supernode": node.is_supernode,
+                    "rs_subnet_subscriber": node.is_rs_subnet_subscriber}
+        for node in nodes
+    }, indent=2))
+    (out_dir / "network-source.json").write_text(json.dumps(
+        {**network["source"], "import_dir": str(network_dir), "edges": network["edges"],
+         "builder": nodes[builder].name,
+         "builder_validators": hosts[builder]["validators"],
+         "builder_supernode": nodes[builder].is_supernode}, indent=2) + "\n")
+
+    peer_list = write_peers_json(nodes, cfg, out_dir, ec_sim_bin, image)
+    peers = {h["id"]: [f"/ip4/{nodes[j].ip}/udp/{CL_PORT}/quic-v1" for j in h["dials"]]
+             for h in hosts}
+    (out_dir / "shadow.yaml").write_text(
+        generate_shadow_yaml(nodes, cfg, gml_path, peers, ec_sim_bin, peer_list))
+    log(f"  {len(nodes)} hosts from {network_dir} ({network['edges']} peer pairs); "
+        f"builder={nodes[builder].name} ({hosts[builder]['validators']} validators, "
+        f"{'supernode' if nodes[builder].is_supernode else 'regular'}); "
+        f"{sum(n.is_supernode for n in nodes)} supernodes")
+    return len(nodes), {
+        "hybrid_selection": "", "hybrid_rs_subnet_fraction": 0.0,
+        "rs_subnet_subscriber_count": 0, "rs_subnet_subscribers": [],
+        "network_import": str(network_dir), "builder": nodes[builder].name,
+    }
+
+
 def _generate_run(cfg: dict, out_dir: Path, seed: int,
                   ec_sim_bin: str, image: str | None = None) -> tuple[int, dict]:
     cfg["sim"]["seed"] = seed
+    gml_path = out_dir / "topology.gml"
+    network_dir = imported_network_dir(cfg, seed)
+    if network_dir is not None:
+        return _generate_imported_run(cfg, out_dir, seed, network_dir, ec_sim_bin, image)
     net = cfg["network"]
     jitter_ratio = float(net.get("jitter_ratio", 0.3))
     packet_loss = float(net.get("packet_loss", 0.0))
@@ -723,7 +848,6 @@ def _generate_run(cfg: dict, out_dir: Path, seed: int,
             node.bandwidth_up = non_up
             node.bandwidth_down = non_down
 
-    gml_path = out_dir / "topology.gml"
     gml_path.write_text(generate_gml(nodes, jitter_ratio, packet_loss, geo_rng))
     (out_dir / "regions.json").write_text(
         json.dumps({node.name: node.region for node in nodes}, indent=2))
@@ -887,7 +1011,7 @@ def main() -> None:
         if runner == "docker":
             docker_run_shadow(image, out_dir)
         else:
-            native_run_shadow(out_dir)
+            native_run_shadow(out_dir, cfg.get("run", {}))
 
         flood, lazy, factor = gossip_tuning_settings(sim_cfg)
         rs_data, rs_total = gossipsub_rs_shard_settings(sim_cfg)
