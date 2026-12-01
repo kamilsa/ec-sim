@@ -37,6 +37,8 @@ pub const NUM_COLUMNS: usize = 128;
 /// per-topic mesh entry in the gossipsub config, so the count is capped.
 pub const MAX_CHUNK_SUBNETS: usize = 512;
 
+pub const GOSSIPSUB_MAX_TRANSMIT_SIZE: usize = 16 * 1024 * 1024;
+
 /// Gossipsub topic for the naive full-payload path.
 pub fn payload_topic() -> IdentTopic {
     IdentTopic::new(TOPIC_PAYLOAD)
@@ -268,7 +270,7 @@ fn gossipsub_config(tuning: &GossipTuning) -> gossipsub::Config {
         .gossip_factor(tuning.gossip_factor)
         .history_length(5)
         .history_gossip(3)
-        .max_transmit_size(16 * 1024 * 1024)
+        .max_transmit_size(GOSSIPSUB_MAX_TRANSMIT_SIZE)
         // Reconstructed hybrid payloads have the original bytes. Give them the
         // same ID as the builder's publication so bridge attempts deduplicate.
         .message_id_fn(content_message_id)

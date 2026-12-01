@@ -6,6 +6,7 @@
 
 #[macro_use]
 mod events;
+mod chunk_signing;
 mod coding;
 mod network;
 mod gossipsub_chunks;
@@ -14,11 +15,15 @@ mod rlnc;
 mod rlnc_proto;
 mod waggle_payload;
 
+use crate::chunk_signing::DEFAULT_CHUNK_SIGNATURE_SIZE;
 use crate::coding::{
     decode_payload_with, encode_payload_shards, encode_payload_shards_with, ColumnShardMessage,
     RsParams, PAYLOAD_DATA_SHARDS, PAYLOAD_TOTAL_SHARDS,
 };
 use crate::events::hex_bytes;
+#[cfg(test)]
+use crate::gossipsub_chunks::split_payload;
+use crate::gossipsub_chunks::{encode_chunks, validate_signed_chunk_size, GossipsubChunkAssembler};
 use crate::network::{
     build_swarm, chunk_subnet_from_topic, chunk_subnet_topic, column_from_topic, column_topic,
     content_message_id_for, dial_peers, gossip_byte_totals, keypair_from_seed,
@@ -26,7 +31,6 @@ use crate::network::{
     subscribe_partial, GossipTuning, MeshTuning,
     SimBehaviour, SimBehaviourEvent, MAX_CHUNK_SUBNETS, NUM_COLUMNS, TOPIC_WAGGLE_PAYLOAD,
 };
-use crate::gossipsub_chunks::{split_payload, GossipsubChunkAssembler, GossipsubChunkMessage};
 use crate::payload_chunks::{
     assign_chunk_recipients, payload_hash_from_group_id, CellBitmap, OutgoingPayloadChunks,
     PartialPayloadChunks, PayloadChunkAssembler, PayloadChunkHeader, PayloadChunkHeaderTracker,
@@ -154,6 +158,18 @@ struct Cli {
     /// Number of raw chunks published in `gossipsub-chunked` mode.
     #[arg(long, default_value_t = 64, value_parser = parse_positive_usize)]
     gossipsub_chunk_count: usize,
+
+    /// Attach mock Merkle-root signatures to raw chunks in Waggle or Gossipsub.
+    #[arg(long)]
+    sign_chunks: bool,
+
+    /// Number of bytes per mock signature when --sign-chunks is enabled.
+    #[arg(long, default_value_t = DEFAULT_CHUNK_SIGNATURE_SIZE, value_parser = parse_positive_usize)]
+    chunk_signature_size: usize,
+
+    /// Waggle only: omit the signature once the peer has it.
+    #[arg(long, requires = "sign_chunks")]
+    waggle_reuse_signature: bool,
 
     /// Send IDONTWANT to chunk-topic mesh peers after accepting each chunk.
     #[arg(long, default_value_t = false)]
@@ -333,6 +349,17 @@ struct Cli {
     /// (`MAX_UNANSWERED_REQUESTS`).
     #[arg(long, default_value_t = 1, value_parser = parse_positive_usize)]
     waggle_max_unanswered_requests: usize,
+
+    /// `waggle`: turn-taking (not in Lighthouse). For each chunk, a hash names
+    /// the one end of each link that may push it; the other end only
+    /// announces it.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    waggle_turn_taking: bool,
+
+    /// `waggle` with turn-taking: wait after the waiting end of a link
+    /// announces a chunk before requesting it from that end.
+    #[arg(long, default_value_t = 200)]
+    waggle_turn_request_delay_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,10 +439,42 @@ fn gossipsub_rs_params(cli: &Cli) -> RsParams {
     }
 }
 
+fn active_chunk_signature_size(cli: &Cli) -> usize {
+    if cli.sign_chunks {
+        cli.chunk_signature_size
+    } else {
+        0
+    }
+}
+
+fn validate_chunk_signing(cli: &Cli) -> Result<(), String> {
+    if cli.waggle_reuse_signature && cli.mode != Mode::Waggle {
+        return Err("--waggle-reuse-signature requires --mode waggle".to_string());
+    }
+    if !cli.sign_chunks {
+        return Ok(());
+    }
+    match cli.mode {
+        Mode::Waggle => Ok(()), // Checked by WaggleParams::validate.
+        Mode::GossipsubChunked | Mode::ChunkSubnets => validate_signed_chunk_size(
+            cli.payload_size_kib.saturating_mul(1024),
+            cli.gossipsub_chunk_count,
+            cli.chunk_signature_size,
+        ),
+        _ => Err(format!("--sign-chunks is not supported in {} mode", cli.mode)),
+    }
+}
+
 /// Lighthouse's dissemination parameters, as configured.
 fn waggle_params(cli: &Cli) -> WaggleParams {
     WaggleParams {
         chunk_count: cli.waggle_chunk_count,
+        signature_size: if cli.mode == Mode::Waggle {
+            active_chunk_signature_size(cli)
+        } else {
+            0
+        },
+        reuse_signature: cli.waggle_reuse_signature,
         push_peers: cli.waggle_push_peers,
         push_phase: Duration::from_millis(cli.waggle_push_phase_ms),
         max_push_share: cli.waggle_max_push_share,
@@ -425,6 +484,8 @@ fn waggle_params(cli: &Cli) -> WaggleParams {
         announce_interval: Duration::from_millis(cli.waggle_announce_interval_ms),
         max_requests_per_peer: cli.waggle_max_requests_per_peer,
         max_unanswered_requests: cli.waggle_max_unanswered_requests,
+        turn_taking: cli.waggle_turn_taking,
+        turn_request_delay: Duration::from_millis(cli.waggle_turn_request_delay_ms),
         ..WaggleParams::default()
     }
 }
@@ -549,8 +610,9 @@ fn publish_gossipsub_chunked(
     swarm: &mut Swarm<SimBehaviour>,
     payload: &[u8],
     chunk_count: usize,
+    signature_size: usize,
 ) {
-    let chunks = match split_payload(payload, chunk_count) {
+    let chunks = match encode_chunks(payload, chunk_count, signature_size) {
         Ok(chunks) => chunks,
         Err(err) => {
             warn!(%err, "gossipsub chunk split failed");
@@ -563,7 +625,7 @@ fn publish_gossipsub_chunked(
         match swarm
             .behaviour_mut()
             .gossipsub
-            .publish(payload_chunked_topic(), chunk.encode())
+            .publish(payload_chunked_topic(), chunk)
         {
             Ok(_) => published += 1,
             Err(err) => warn!(%err, "gossipsub chunk publish failed"),
@@ -588,11 +650,9 @@ fn handle_gossipsub_chunked(
     idontwant_message_id: Option<gossipsub::MessageId>,
     data: &[u8],
 ) {
-    let Ok(chunk) = GossipsubChunkMessage::decode(data) else {
+    let Some((chunk_count, outcome)) = state.receive(data, None) else {
         return;
     };
-    let chunk_count = chunk.chunk_count;
-    let outcome = state.merge(chunk);
     if outcome.added {
         event!(
             "chunk_received",
@@ -617,8 +677,13 @@ fn handle_gossipsub_chunked(
 ///
 /// Unlike `rs-subnets` there is no erasure coding: every chunk is required, so a
 /// receiver reconstructs only once all of them arrive.
-fn publish_chunk_subnets(swarm: &mut Swarm<SimBehaviour>, payload: &[u8], chunk_count: usize) {
-    let chunks = match split_payload(payload, chunk_count) {
+fn publish_chunk_subnets(
+    swarm: &mut Swarm<SimBehaviour>,
+    payload: &[u8],
+    chunk_count: usize,
+    signature_size: usize,
+) {
+    let chunks = match encode_chunks(payload, chunk_count, signature_size) {
         Ok(chunks) => chunks,
         Err(err) => {
             warn!(%err, "chunk-subnets split failed");
@@ -631,7 +696,7 @@ fn publish_chunk_subnets(swarm: &mut Swarm<SimBehaviour>, payload: &[u8], chunk_
         match swarm
             .behaviour_mut()
             .gossipsub
-            .publish(chunk_subnet_topic(index), chunk.encode())
+            .publish(chunk_subnet_topic(index), chunk)
         {
             Ok(_) => published += 1,
             Err(err) => warn!(subnet = index, %err, "chunk-subnets publish failed"),
@@ -660,16 +725,11 @@ fn handle_chunk_subnets(
     let Some(subnet) = chunk_subnet_from_topic(topic) else {
         return;
     };
-    let Ok(chunk) = GossipsubChunkMessage::decode(data) else {
-        return;
-    };
     // A chunk only counts on the subnet that carries its index, so a misrouted
     // or mislabelled message cannot be merged.
-    if chunk.index as usize != subnet {
+    let Some((chunk_count, outcome)) = state.receive(data, Some(subnet)) else {
         return;
-    }
-    let chunk_count = chunk.chunk_count;
-    let outcome = state.merge(chunk);
+    };
     if outcome.added {
         event!(
             "chunk_received",
@@ -1213,8 +1273,12 @@ fn build_mode_state(cli: &Cli, waggle: Option<WaggleNode>) -> ModeState {
             header_tracker: PayloadChunkHeaderTracker::new(4),
             recipients: cli.payload_chunk_recipients,
         }),
-        Mode::GossipsubChunked => ModeState::Chunked(GossipsubChunkAssembler::new()),
-        Mode::ChunkSubnets => ModeState::ChunkSubnets(GossipsubChunkAssembler::new()),
+        Mode::GossipsubChunked => {
+            ModeState::Chunked(GossipsubChunkAssembler::new(active_chunk_signature_size(cli)))
+        }
+        Mode::ChunkSubnets => {
+            ModeState::ChunkSubnets(GossipsubChunkAssembler::new(active_chunk_signature_size(cli)))
+        }
         Mode::GossipsubRs => ModeState::GossipsubRs(RsSubnetState::with_params(
             gossipsub_rs_params(cli),
             false,
@@ -1249,12 +1313,22 @@ fn publish_payload(
             }
         }
         Mode::GossipsubChunked => {
-            publish_gossipsub_chunked(swarm, payload, cli.gossipsub_chunk_count);
+            publish_gossipsub_chunked(
+                swarm,
+                payload,
+                cli.gossipsub_chunk_count,
+                active_chunk_signature_size(cli),
+            );
             mark_reconstructed(reconstructed, payload);
         }
         Mode::RsSubnets => publish_rs_subnets(swarm, payload, reconstructed),
         Mode::ChunkSubnets => {
-            publish_chunk_subnets(swarm, payload, cli.gossipsub_chunk_count);
+            publish_chunk_subnets(
+                swarm,
+                payload,
+                cli.gossipsub_chunk_count,
+                active_chunk_signature_size(cli),
+            );
             mark_reconstructed(reconstructed, payload);
         }
         Mode::GossipsubRs => {
@@ -1651,6 +1725,11 @@ async fn main() {
         }
     }
 
+    if let Err(error) = validate_chunk_signing(&cli) {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+
     let waggle_params = waggle_params(&cli);
     if cli.mode == Mode::Waggle {
         if let Err(error) = waggle_params.validate() {
@@ -1788,7 +1867,7 @@ async fn main() {
     let mut waggle_events = None;
     let waggle_node = waggle_topic_events.map(|topic_events| {
         let handle =
-            WaggleService::spawn(waggle_params, TOPIC_WAGGLE_PAYLOAD, topic_events, cli.seed);
+            WaggleService::spawn(waggle_params, local_peer_id, TOPIC_WAGGLE_PAYLOAD, topic_events, cli.seed);
         let (node, events) = WaggleNode::new(waggle_params, handle);
         waggle_events = Some(events);
         node.track(&payload, false);
@@ -2095,7 +2174,7 @@ mod tests {
         let mut chunks = split_payload(&payload, 64).unwrap();
         // Reverse arrival order: no erasure slack, so the last chunk decides.
         chunks.reverse();
-        let mut assembler = GossipsubChunkAssembler::new();
+        let mut assembler = GossipsubChunkAssembler::new(0);
         let last = chunks.pop().unwrap();
         for chunk in chunks {
             assert!(assembler.merge(chunk).payload.is_none());
@@ -2201,6 +2280,10 @@ mod tests {
             "2",
             "--waggle-max-unanswered-requests",
             "3",
+            "--waggle-turn-taking",
+            "true",
+            "--waggle-turn-request-delay-ms",
+            "150",
         ])
         .unwrap();
         let params = waggle_params(&cli);
@@ -2217,6 +2300,8 @@ mod tests {
                 announce_interval: Duration::from_millis(20),
                 max_requests_per_peer: 2,
                 max_unanswered_requests: 3,
+                turn_taking: true,
+                turn_request_delay: Duration::from_millis(150),
                 ..WaggleParams::default()
             }
         );

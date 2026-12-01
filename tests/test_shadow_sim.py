@@ -192,6 +192,31 @@ class HybridSubscriberSelectionTests(unittest.TestCase):
             }}, [])
 
 
+class ChunkSigningSettingsTests(unittest.TestCase):
+    def test_signing_flags_are_passed_to_nodes(self) -> None:
+        sim = {"mode": "waggle", "seed": 42}
+        self.assertEqual(shadow_sim.chunk_signing_settings(sim),
+                         {"sign_chunks": False, "chunk_signature_size": 2400})
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": sim}, [])
+        self.assertNotIn("--sign-chunks", args)
+        self.assertIn("--chunk-signature-size 2400", args)
+        for mode in ("waggle", "gossipsub-chunked", "chunk-subnets"):
+            args = shadow_sim.build_args(nodes(1)[0], {"sim": {
+                **sim, "mode": mode, "sign_chunks": True, "chunk_signature_size": 3100,
+            }}, [])
+            self.assertIn("--sign-chunks", args)
+            self.assertIn("--chunk-signature-size 3100", args)
+
+    def test_signing_rejects_invalid_settings(self) -> None:
+        for override in ({"sign_chunks": "true"}, {"chunk_signature_size": 0},
+                         {"chunk_signature_size": True}, {"mode": "gossipsub"},
+                         {"chunk_signature_size": 16 * 1024 * 1024}):
+            with self.subTest(override=override), self.assertRaises(SystemExit):
+                shadow_sim.chunk_signing_settings({
+                    "mode": "gossipsub-chunked", "sign_chunks": True, **override,
+                })
+
+
 class WaggleSettingsTests(unittest.TestCase):
     def test_waggle_mode_is_accepted_and_the_old_ones_are_gone(self) -> None:
         self.assertEqual(shadow_sim.mode_setting({"mode": "waggle"}), "waggle")
@@ -211,7 +236,34 @@ class WaggleSettingsTests(unittest.TestCase):
             "waggle_announce_interval_ms": 50,
             "waggle_max_requests_per_peer": 1,
             "waggle_max_unanswered_requests": 1,
+            "waggle_turn_request_delay_ms": 200,
+            "waggle_turn_taking": False,
+            "waggle_reuse_signature": False,
         })
+
+    def test_signature_reuse_is_opt_in_and_requires_signed_waggle(self) -> None:
+        sim = {"mode": "waggle", "seed": 42, "sign_chunks": True}
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": sim}, [])
+        self.assertNotIn("--waggle-reuse-signature", args)
+        enabled = {**sim, "waggle_reuse_signature": True}
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": enabled}, [])
+        self.assertIn("--waggle-reuse-signature", args)
+        for override in ({"sign_chunks": False}, {"mode": "gossipsub-chunked"},
+                         {"waggle_reuse_signature": "true"}):
+            with self.subTest(override=override), self.assertRaises(SystemExit):
+                shadow_sim.waggle_settings({**enabled, **override})
+
+    def test_turn_taking_is_a_boolean_flag(self) -> None:
+        args = shadow_sim.build_args(nodes(1)[0], {"sim": {
+            "mode": "waggle", "seed": 42, "waggle_turn_taking": True,
+            "waggle_turn_request_delay_ms": 150,
+        }}, [])
+        self.assertIn("--waggle-turn-taking true", args)
+        self.assertIn("--waggle-turn-request-delay-ms 150", args)
+        self.assertIn("--waggle-turn-taking false", shadow_sim.build_args(
+            nodes(1)[0], {"sim": {"mode": "waggle", "seed": 42}}, []))
+        with self.assertRaises(SystemExit):
+            shadow_sim.waggle_settings({"mode": "waggle", "waggle_turn_taking": "yes"})
 
     def test_waggle_settings_are_emitted_with_dashes(self) -> None:
         args = shadow_sim.build_args(nodes(1)[0], {"sim": {

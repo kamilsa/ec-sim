@@ -37,7 +37,34 @@ class LiveNetvizTests(unittest.TestCase):
     def test_waggle_mode_forwards_chunks(self) -> None:
         self.run_chain("waggle", 23247)
 
-    def run_chain(self, mode: str, base_port: int) -> None:
+    @unittest.skipUnless(BIN.exists(), "build ec-sim with cargo build first")
+    def test_signed_chunks_reach_the_end_of_the_chain(self) -> None:
+        cases = (
+            ("waggle", None, False),
+            ("waggle", 3100, True),
+            ("gossipsub-chunked", None, False),
+            ("chunk-subnets", 3100, False),
+        )
+        for offset, (mode, size, pull_only) in enumerate(cases):
+            with self.subTest(mode=mode, size=size, pull_only=pull_only):
+                args = ["--sign-chunks"]
+                if size is not None:
+                    args += ["--chunk-signature-size", str(size)]
+                if pull_only:
+                    args += ["--waggle-push-peers", "0"]
+                self.run_chain(mode, 23257 + offset * 10, args, size or 2400)
+
+    @unittest.skipUnless(BIN.exists(), "build ec-sim with cargo build first")
+    def test_waggle_signature_reuse_works_for_push_and_pull(self) -> None:
+        for offset, pull_only in enumerate((False, True)):
+            with self.subTest(pull_only=pull_only):
+                args = ["--sign-chunks", "--waggle-reuse-signature"]
+                if pull_only:
+                    args += ["--waggle-push-peers", "0"]
+                self.run_chain("waggle", 23307 + offset * 10, args, 2400, True)
+
+    def run_chain(self, mode: str, base_port: int, extra_args: list[str] | None = None,
+                  signature_size: int = 0, reuse_signature: bool = False) -> None:
         ids = subprocess.check_output([str(BIN), "--dump-peer-ids", "51,52,53"], text=True).splitlines()
         with tempfile.TemporaryDirectory() as temp:
             run = Path(temp)
@@ -70,6 +97,7 @@ class LiveNetvizTests(unittest.TestCase):
                        "--rlnc-chunks", "2", "--rlnc-fanout", "1",
                        "--gossipsub-chunk-count", "2",
                        "--waggle-chunk-count", "2"]
+                cmd.extend(extra_args or [])
                 for profile in ("chunked", "gossipsub-rs", "subnet", "chunk-subnet", "partial"):
                     cmd.extend([f"--{profile}-mesh-n-low", "1",
                                 f"--{profile}-mesh-outbound-min", "1"])
@@ -106,9 +134,23 @@ class LiveNetvizTests(unittest.TestCase):
                     # transfer that carries one has its index.
                     self.assertEqual({t["layer"] for t in transfers}, {"chunk"}, stats)
                     self.assertTrue(any(isinstance(t["index"], int) for t in transfers), stats)
+                if mode == "waggle" or signature_size:
                     for i in range(3):
                         log = (hosts / f"node{i:03}" / "ec-sim.1000.stdout").read_text()
                         self.assertIn("EVENT kind=payload_reconstructed", log, f"node{i:03}")
+                if reuse_signature:
+                    for source in (0, 1):
+                        link = sorted((t for t in transfers if t["node"] == source
+                                       and t["to"] == source + 1), key=lambda t: t["t"])
+                        self.assertEqual({t["index"] for t in link}, {0, 1}, stats)
+                        self.assertEqual([t["bytes"] >= signature_size for t in link],
+                                         [True, False], stats)
+                elif signature_size and mode == "waggle":
+                    self.assertTrue(all(t["bytes"] >= signature_size for t in transfers), stats)
+                elif signature_size:
+                    # A 512-byte chunk, 56-byte bincode header and one 32-byte proof node.
+                    self.assertEqual({t["bytes"] for t in transfers},
+                                     {512 + 56 + 32 + signature_size})
             finally:
                 for process, out in processes:
                     if process.poll() is None:

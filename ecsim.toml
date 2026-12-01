@@ -23,6 +23,8 @@ observe_secs = 20             # window after publish before every node exits
 # 60/80/90 with 18 outbound peers. Validated at 128/128 reconstructed, t95=856 ms.
 payload_chunk_recipients = 3  # rs-partial: mesh peers seeded per shard
 gossipsub_chunk_count = 64    # gossipsub-chunked / chunk-subnets: raw payload chunks
+sign_chunks = false          # waggle / gossipsub-chunked / chunk-subnets: mock Merkle signatures
+chunk_signature_size = 2400  # bytes added per chunk when sign_chunks is enabled
 chunked_send_idontwant = false # gossipsub-chunked / chunk-subnets: notify mesh peers after each accepted chunk
 chunked_gossip_lazy = 0       # gossipsub-chunked: D_lazy (other modes use gossip_lazy)
 # gossipsub-rs: RS rate for the single shard topic. Any `data_shards` of
@@ -45,6 +47,7 @@ hybrid_rs_subnet_fraction = 0.25
 # no mesh: every connected peer is a candidate, so peers_per_node sets the fan-in.
 # No block is gossiped: every node tracks the payload before the builder publishes.
 waggle_chunk_count = 64                 # TOTAL_EXECUTION_PAYLOAD_CHUNKS (power of two, <= 256)
+waggle_reuse_signature = false          # with sign_chunks: send the signature only when the peer needs it
 waggle_push_peers = 2                   # PUSH_PEERS: peers each new chunk is pushed to
 waggle_push_phase_ms = 250              # PUSH_PHASE: relays push only this long after their first chunk
 waggle_max_push_share = 2               # MAX_PUSH_SHARE: cap per peer, in multiples of its even share
@@ -54,6 +57,10 @@ waggle_request_timeout_per_byte_us = 16 # REQUEST_TIMEOUT_PER_BYTE
 waggle_announce_interval_ms = 50        # ANNOUNCE_INTERVAL
 waggle_max_requests_per_peer = 1        # MAX_REQUESTS_PER_PEER
 waggle_max_unanswered_requests = 1      # MAX_UNANSWERED_REQUESTS
+# Turn-taking (not in Lighthouse): per chunk, one end of each link may push it;
+# the other only announces it and is asked for it after the delay below.
+waggle_turn_taking = false
+waggle_turn_request_delay_ms = 200      # wait before requesting from the waiting end
 
 # Gossipsub fan-out. libp2p defaults flood_publish to true; Ethereum clients set
 # false. Zero lazy gossip so amplification does not dominate the comparison.

@@ -70,6 +70,11 @@ DEFAULT_WARMUP_SECS = 15
 DEFAULT_OBSERVE_SECS = 20
 DEFAULT_PAYLOAD_CHUNK_RECIPIENTS = 4
 DEFAULT_GOSSIPSUB_CHUNK_COUNT = 64
+DEFAULT_CHUNK_SIGNATURE_SIZE = 2400
+# Match the signed raw-chunk frame budget in src/gossipsub_chunks.rs.
+GOSSIPSUB_MAX_TRANSMIT_SIZE = 16 * 1024 * 1024
+GOSSIPSUB_CHUNK_HEADER_LEN = 56
+GOSSIPSUB_RPC_OVERHEAD = 1024
 DEFAULT_CHUNKED_SEND_IDONTWANT = False
 DEFAULT_CHUNKED_GOSSIP_LAZY = 0
 DEFAULT_RLNC_CHUNKS = 10
@@ -88,7 +93,11 @@ WAGGLE_SETTINGS = (
     ("waggle_announce_interval_ms", 50, 0),        # ANNOUNCE_INTERVAL
     ("waggle_max_requests_per_peer", 1, 1),        # MAX_REQUESTS_PER_PEER
     ("waggle_max_unanswered_requests", 1, 1),      # MAX_UNANSWERED_REQUESTS
+    ("waggle_turn_request_delay_ms", 200, 0),      # turn-taking: wait before asking the waiting end
 )
+# Turn-taking (not in Lighthouse): per chunk, one end of each link pushes it and
+# the other only announces it.
+DEFAULT_WAGGLE_TURN_TAKING = False
 # MAX_PAYLOAD_SIZE (10 MiB): what TOTAL_EXECUTION_PAYLOAD_CHUNKS chunks carry.
 WAGGLE_MAX_PAYLOAD_KIB = 10 * 1024
 DEFAULT_HYBRID_SELECTION = "fraction"
@@ -182,14 +191,49 @@ def gossipsub_rs_shard_settings(sim: dict) -> tuple[int, int]:
     return data, total
 
 
-def waggle_settings(sim: dict) -> dict[str, int]:
+def chunk_signing_settings(sim: dict) -> dict[str, int | bool]:
+    enabled = sim.get("sign_chunks", False)
+    if not isinstance(enabled, bool):
+        die("[sim].sign_chunks must be true or false")
+    size = _positive_int(sim, "chunk_signature_size", DEFAULT_CHUNK_SIGNATURE_SIZE)
+    if size > 2 * sys.maxsize + 1:
+        die("[sim].chunk_signature_size exceeds the node's integer range")
+    if enabled:
+        mode = mode_setting(sim)
+        if mode in ("gossipsub-chunked", "chunk-subnets"):
+            payload = _positive_int(sim, "payload_size_kib", DEFAULT_PAYLOAD_SIZE_KIB) * 1024
+            count = min(gossipsub_chunk_count_setting(sim), payload)
+            if count > 0xFFFFFFFF:
+                die("chunk count exceeds the wire format limit")
+            chunk_len = (payload + count - 1) // count
+            proof_len = (count - 1).bit_length() * 32
+            frame_budget = GOSSIPSUB_MAX_TRANSMIT_SIZE - GOSSIPSUB_RPC_OVERHEAD
+            if GOSSIPSUB_CHUNK_HEADER_LEN + chunk_len + proof_len + size > frame_budget:
+                die("signed chunk exceeds the Gossipsub frame budget of "
+                    f"{GOSSIPSUB_MAX_TRANSMIT_SIZE} bytes")
+        elif mode != "waggle":
+            die(f"[sim].sign_chunks is not supported in {mode} mode")
+    return {"sign_chunks": enabled, "chunk_signature_size": size}
+
+
+def waggle_settings(sim: dict) -> dict[str, int | bool]:
     """Settings for `waggle`, keyed by their [sim] names, mirroring
     WaggleParams::validate. Waggle keeps no mesh, so no *_mesh_* profile applies.
     """
-    settings = {}
+    settings: dict[str, int | bool] = {}
     for key, default, minimum in WAGGLE_SETTINGS:
         reader = _positive_int if minimum == 1 else _nonneg_int
         settings[key] = reader(sim, key, default)
+    turn_taking = sim.get("waggle_turn_taking", DEFAULT_WAGGLE_TURN_TAKING)
+    if not isinstance(turn_taking, bool):
+        die("[sim].waggle_turn_taking must be true or false")
+    settings["waggle_turn_taking"] = turn_taking
+    reuse_signature = sim.get("waggle_reuse_signature", False)
+    if not isinstance(reuse_signature, bool):
+        die("[sim].waggle_reuse_signature must be true or false")
+    if reuse_signature and (mode_setting(sim) != "waggle" or sim.get("sign_chunks") is not True):
+        die("[sim].waggle_reuse_signature requires mode = 'waggle' and sign_chunks = true")
+    settings["waggle_reuse_signature"] = reuse_signature
     count = settings["waggle_chunk_count"]
     if count & (count - 1) or count > 256:
         die("[sim].waggle_chunk_count must be a power of two of at most 256, got "
@@ -205,7 +249,13 @@ def waggle_args(sim: dict) -> list[str]:
     """`--waggle-*` flags for every node."""
     parts: list[str] = []
     for key, value in waggle_settings(sim).items():
-        parts += [f"--{key.replace('_', '-')}", str(value)]
+        flag = f"--{key.replace('_', '-')}"
+        if key == "waggle_reuse_signature":
+            if value:
+                parts.append(flag)
+        else:
+            text = str(value).lower() if isinstance(value, bool) else str(value)
+            parts += [flag, text]
     return parts
 
 
@@ -465,6 +515,10 @@ def build_args(node: Node, cfg: dict, peers: list[str],
     parts += ["--gossipsub-rs-data-shards", str(rs_data),
               "--gossipsub-rs-total-shards", str(rs_total)]
     parts += waggle_args(sim)
+    signing = chunk_signing_settings(sim)
+    parts += ["--chunk-signature-size", str(signing["chunk_signature_size"])]
+    if signing["sign_chunks"]:
+        parts.append("--sign-chunks")
     if chunked_send_idontwant_setting(sim):
         parts.append("--chunked-send-idontwant")
     if node.is_builder:
@@ -757,6 +811,7 @@ def main() -> None:
     gossip_tuning_settings(sim_cfg)
     gossipsub_chunk_count_setting(sim_cfg)
     gossipsub_rs_shard_settings(sim_cfg)
+    chunk_signing_settings(sim_cfg)
     waggle_settings(sim_cfg)
     chunked_send_idontwant_setting(sim_cfg)
     _nonneg_int(sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY)
@@ -858,6 +913,7 @@ def main() -> None:
               "gossipsub_rs_data_shards": rs_data,
               "gossipsub_rs_total_shards": rs_total,
               **waggle_settings(sim_cfg),
+              **chunk_signing_settings(sim_cfg),
               "chunked_send_idontwant": chunked_send_idontwant_setting(sim_cfg),
               "chunked_gossip_lazy": _nonneg_int(
                    sim_cfg, "chunked_gossip_lazy", DEFAULT_CHUNKED_GOSSIP_LAZY),

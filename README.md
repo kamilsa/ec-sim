@@ -80,6 +80,28 @@ isolates the effect of per-chunk topic separation; comparing it against
 128 shards the moment it decodes, while an all-of-N mode has nothing left to
 suppress once it holds every chunk.
 
+### Simulated chunk signing
+
+Set `[sim].sign_chunks = true` in `waggle`, `gossipsub-chunked`, or
+`chunk-subnets` to send a Merkle authentication path and a mock signature
+with every chunk. `[sim].chunk_signature_size` defaults to 2400 bytes.
+The equivalent node flags are `--sign-chunks --chunk-signature-size 2400`;
+use the same settings on every node in the run.
+
+The simulator generates deterministic bytes from the chunk tree root and
+repeats them on each chunk to model signature bandwidth. Waggle reuses its
+existing proof and places the signature outside Snappy compression. In the
+raw Gossipsub modes, the path adds 32 bytes per tree level on top of the
+signature. Both additions are included in wire metrics.
+
+With Waggle signing enabled, set `[sim].waggle_reuse_signature = true`
+(`--waggle-reuse-signature`) to send a signature only on the first chunk
+queued to a peer on its ordered topic stream. A peer that already advertised
+or sent a valid chunk can receive later chunks without the signature. A receiver
+checks every Merkle path and accepts an omitted signature only after
+verifying one for that payload. All nodes in a run need the same setting.
+`waggle_stats` reports `signatures_sent` and `signatures_omitted`.
+
 ### Gossipsub RS
 
 `gossipsub-rs` is `gossipsub-chunked` with erasure coding: the payload is
@@ -143,14 +165,24 @@ library leaves to the application.
   `[sim].waggle_request_timeout_per_byte_us` (16) per chunk byte, and peers
   with `[sim].waggle_max_unanswered_requests` (1) timed-out requests are not
   asked. Requested chunks are served at once.
+- **Turn-taking** (`[sim].waggle_turn_taking = true`; off by default, not in
+  Lighthouse). Adapted from leansim's signature-propagation report: for each
+  chunk, a SHA-256 hash of the payload root, the chunk index and the two peer
+  ids names the one end of each link that may push the chunk over it. The other
+  end, the waiting end, never pushes it there and only announces it in its
+  have-bitmap. A peer requests a chunk from the waiting end only
+  `[sim].waggle_turn_request_delay_ms` (200) after it announced the chunk, and
+  only if the chunk didn't arrive from elsewhere meanwhile; chunks announced by
+  the pushing end are requested as before. The builder follows the same rule.
+  `waggle_stats` counts the requests sent to waiting ends as `turn_requests`.
 
 Not ported: slot tracking windows and block lookups for announced payloads
 (the run has one payload, which every node tracks), and peer-manager
 scoring (a misbehaving peer is ignored for the payload and a `waggle_penalty`
 event is emitted). The mode emits `waggle_payload_tracked`,
 `chunk_received` (with `index` and `from`), `waggle_reassembled`, and at the end
-`waggle_stats` (chunks pushed, served, requested, retried, duplicates, send
-queue errors). Waggle bytes are counted per protobuf frame at the channels the
+`waggle_stats` (chunks pushed, served, requested, retried, requested from a
+waiting end, duplicates, send queue errors). Waggle bytes are counted per protobuf frame at the channels the
 library hands to the application, and NetVis `wire_send` events are emitted
 when a message is queued, not when it is flushed.
 

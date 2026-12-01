@@ -33,6 +33,14 @@
 //!   `max_unanswered_requests` timed-out requests. A request is our metadata
 //!   with request bits set; peers serve requested chunks right away.
 //!
+//! - **Turn-taking** (`turn_taking`, not in Lighthouse; leansim's
+//!   signature-propagation report). For each chunk, a hash of the payload,
+//!   the chunk index and the two peer ids names the end of a link that may
+//!   push the chunk over it. The other end, the waiting end, never pushes it
+//!   there and only announces it in its have-bitmap. A peer requests a chunk
+//!   from the waiting end only `turn_request_delay` after the waiting end
+//!   announced it, if it didn't get it elsewhere meanwhile.
+//!
 //! What differs from Lighthouse, as a simulator has a single payload and no
 //! chain: there is no slot tracking window or cleanup, announcements of
 //! payloads we don't track are ignored (every node tracks the one payload),
@@ -61,6 +69,7 @@ use tokio::time::{sleep_until, Instant};
 use tracing::{debug, warn};
 use waggle::handler::{ObjectPieces, PieceSender, TopicEvent};
 
+use crate::chunk_signing::{mock_signature, root_from_proof, ChunkTree, Root, ROOT_LEN};
 use crate::events::{hex_bytes, now_ms, now_us};
 use crate::payload_chunks::CellBitmap;
 
@@ -71,21 +80,21 @@ pub const MAX_PAYLOAD_SIZE: usize = 10 * 1024 * 1024;
 /// Lighthouse `WAGGLE_MESSAGE_OVERHEAD`: room in a waggle message besides the
 /// chunk (object id, metadata, protobuf framing).
 const WAGGLE_MESSAGE_OVERHEAD: usize = 1024;
-
-/// Bytes of a block root, the waggle object id.
-const ROOT_LEN: usize = 32;
+const CHUNK_LENGTH_PREFIX: usize = size_of::<u32>();
 
 /// Lighthouse `MESSAGE_QUEUE_SIZE`: the service's queue of payloads and peer
 /// subscriptions.
 const MESSAGE_QUEUE_SIZE: usize = 1_024;
-
-pub type Root = [u8; ROOT_LEN];
 
 /// The dissemination parameters. Defaults are Lighthouse's constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaggleParams {
     /// `TOTAL_EXECUTION_PAYLOAD_CHUNKS`: a power of two, at most 256.
     pub chunk_count: usize,
+    /// Mock signature bytes appended to each chunk, zero when disabled.
+    pub signature_size: usize,
+    /// Send the signature only to peers that still need it.
+    pub reuse_signature: bool,
     /// `PUSH_PEERS`.
     pub push_peers: usize,
     /// `PUSH_PHASE`.
@@ -106,12 +115,19 @@ pub struct WaggleParams {
     pub max_requests_per_peer: usize,
     /// `MAX_UNANSWERED_REQUESTS`.
     pub max_unanswered_requests: usize,
+    /// Turn-taking: per chunk, only one end of each link may push it.
+    pub turn_taking: bool,
+    /// Turn-taking: wait after the waiting end of a link announces a chunk
+    /// before requesting it from that end.
+    pub turn_request_delay: Duration,
 }
 
 impl Default for WaggleParams {
     fn default() -> Self {
         Self {
             chunk_count: 64,
+            signature_size: 0,
+            reuse_signature: false,
             push_peers: 2,
             push_phase: Duration::from_millis(250),
             max_push_share: 2,
@@ -122,6 +138,8 @@ impl Default for WaggleParams {
             request_retry_delay: Duration::from_millis(100),
             max_requests_per_peer: 1,
             max_unanswered_requests: 1,
+            turn_taking: false,
+            turn_request_delay: Duration::from_millis(200),
         }
     }
 }
@@ -142,6 +160,13 @@ impl WaggleParams {
         }
         if self.max_unanswered_requests == 0 {
             return Err("waggle max unanswered requests must be positive".to_string());
+        }
+        if self.reuse_signature && self.signature_size == 0 {
+            return Err("Waggle signature reuse requires chunk signing".to_string());
+        }
+        // The frame buffer must also fit the protobuf varint length prefix.
+        if self.max_message_size() > isize::MAX as usize - usize::BITS.div_ceil(7) as usize {
+            return Err("signed chunk exceeds the Waggle frame size limit".to_string());
         }
         Ok(())
     }
@@ -164,12 +189,15 @@ impl WaggleParams {
     /// The largest waggle message we accept: the largest chunk, compressed as
     /// badly as snappy can, plus the rest of the message.
     pub fn max_message_size(&self) -> usize {
-        snap::raw::max_compress_len(self.max_chunk_ssz_len()) + WAGGLE_MESSAGE_OVERHEAD
+        let prefix = usize::from(self.reuse_signature) * CHUNK_LENGTH_PREFIX;
+        (snap::raw::max_compress_len(self.max_chunk_ssz_len()) + WAGGLE_MESSAGE_OVERHEAD + prefix)
+            .saturating_add(self.signature_size)
     }
 
-    /// The request timeout for chunks of `chunk_len` bytes.
+    /// The request timeout for a chunk with `chunk_len` payload bytes.
     fn request_timeout_for(&self, chunk_len: usize) -> Duration {
-        let chunk_len = u32::try_from(chunk_len).unwrap_or(u32::MAX);
+        let chunk_len =
+            u32::try_from(chunk_len.saturating_add(self.signature_size)).unwrap_or(u32::MAX);
         self.request_timeout
             .saturating_add(self.request_timeout_per_byte.saturating_mul(chunk_len))
     }
@@ -185,6 +213,32 @@ impl WaggleParams {
     }
 }
 
+/// Turn-taking: the chunks of payload `object_id` that `peer`, not `local`,
+/// may push over their link. Both ends hash the same inputs, so for each chunk
+/// exactly one end pushes and the other waits.
+fn waiting_turns(object_id: &Root, local: &PeerId, peer: &PeerId, count: usize) -> CellBitmap {
+    let (local, peer) = (local.to_bytes(), peer.to_bytes());
+    let local_is_low = local <= peer;
+    let (low, high) = if local_is_low {
+        (&local, &peer)
+    } else {
+        (&peer, &local)
+    };
+    let mut waits = CellBitmap::with_len(count);
+    for index in 0..count {
+        let mut hasher = Sha256::new();
+        hasher.update(object_id);
+        hasher.update((index as u32).to_le_bytes());
+        hasher.update(low);
+        hasher.update(high);
+        let low_pushes = hasher.finalize()[0] & 1 == 0;
+        if low_pushes != local_is_low {
+            waits.set(index);
+        }
+    }
+    waits
+}
+
 /// The waggle configuration Lighthouse runs: peers may only subscribe to our
 /// topic, once, and messages are bounded by the largest chunk.
 pub fn waggle_config(params: &WaggleParams, topic: &str) -> waggle::config::Config {
@@ -197,17 +251,6 @@ pub fn waggle_config(params: &WaggleParams, topic: &str) -> waggle::config::Conf
 // ---------------------------------------------------------------------------
 // Chunks and their commitment (Lighthouse `payload_chunk.rs`)
 // ---------------------------------------------------------------------------
-
-fn sha256(data: &[u8]) -> Root {
-    Sha256::digest(data).into()
-}
-
-fn hash_pair(left: &Root, right: &Root) -> Root {
-    let mut hasher = Sha256::new();
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
-}
 
 /// SSZ fixed part of a `PayloadChunk`: index, chunk offset, proof.
 fn chunk_fixed_len(depth: usize) -> usize {
@@ -226,15 +269,7 @@ impl PayloadChunk {
     /// Spec `verify_payload_chunk_inclusion_proof`. Only the low `depth` bits
     /// of `index` are checked, so the caller bounds the index.
     pub fn verify_inclusion_proof(&self, root: &Root) -> bool {
-        let mut node = sha256(&self.chunk);
-        for (level, sibling) in self.proof.iter().enumerate() {
-            node = if (self.index as usize >> level) & 1 == 1 {
-                hash_pair(sibling, &node)
-            } else {
-                hash_pair(&node, sibling)
-            };
-        }
-        node == *root
+        root_from_proof(&self.chunk, self.index as usize, self.proof.iter().copied()) == *root
     }
 
     /// SSZ: `index: uint8`, `chunk: List[byte]` (offset), `proof: Vector[Bytes32]`.
@@ -291,23 +326,6 @@ pub fn split_into_chunks(data: &[u8], params: &WaggleParams) -> Result<Vec<Vec<u
         .collect())
 }
 
-/// The Merkle tree over the chunks' SHA-256 hashes, leaves first.
-fn chunks_tree(chunks: &[Vec<u8>]) -> Vec<Vec<Root>> {
-    let mut layers = vec![chunks.iter().map(|chunk| sha256(chunk)).collect::<Vec<_>>()];
-    while layers.last().is_some_and(|layer| layer.len() > 1) {
-        let next = layers
-            .last()
-            .expect("non-empty")
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[left, right]| hash_pair(left, right))
-            .collect();
-        layers.push(next);
-    }
-    layers
-}
-
 /// Lighthouse `PayloadChunk::build_payload_chunks`: the chunk messages
 /// publishing `payload` and the `payload_chunks_root` they verify against,
 /// i.e. the `hash_tree_root` of `Vector[Bytes32, chunk_count]` of chunk hashes.
@@ -316,25 +334,16 @@ pub fn build_payload_chunks(
     params: &WaggleParams,
 ) -> Result<(Vec<Arc<PayloadChunk>>, Root), String> {
     let chunks = split_into_chunks(payload, params)?;
-    let tree = chunks_tree(&chunks);
-    let root = tree
-        .last()
-        .and_then(|layer| layer.first())
-        .copied()
-        .expect("tree root");
+    let tree = ChunkTree::new(chunks.iter());
+    let root = tree.root();
     let chunks = chunks
         .into_iter()
         .enumerate()
         .map(|(index, chunk)| {
-            let proof = tree[..tree.len() - 1]
-                .iter()
-                .enumerate()
-                .map(|(level, layer)| layer[(index >> level) ^ 1])
-                .collect();
             Arc::new(PayloadChunk {
                 index: index as u8,
                 chunk,
-                proof,
+                proof: tree.proof(index).collect(),
             })
         })
         .collect();
@@ -360,9 +369,19 @@ pub fn reassemble(chunks: &[&[u8]], params: &WaggleParams) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// Snappy compressed SSZ, like gossipsub message data.
-fn encode_chunk(chunk: &PayloadChunk) -> Result<Vec<u8>, snap::Error> {
-    snap::raw::Encoder::new().compress_vec(&chunk.to_ssz())
+/// Cache one encoding; with reuse, its prefix is also the frame without a signature.
+fn encode_chunk(
+    chunk: &PayloadChunk,
+    signature: &[u8],
+    reuse_signature: bool,
+) -> Result<Bytes, snap::Error> {
+    let mut encoded = snap::raw::Encoder::new().compress_vec(&chunk.to_ssz())?;
+    if reuse_signature {
+        let compressed_len = u32::try_from(encoded.len()).expect("Waggle chunk fits in u32");
+        encoded.splice(..0, compressed_len.to_le_bytes());
+    }
+    encoded.extend_from_slice(signature);
+    Ok(encoded.into())
 }
 
 /// Decodes a chunk encoded with `encode_chunk`, checking the lengths before
@@ -472,8 +491,12 @@ pub struct WaggleStats {
     pub mutual_peers: AtomicUsize,
     pub chunks_pushed: AtomicU64,
     pub chunks_served: AtomicU64,
+    pub signatures_sent: AtomicU64,
+    pub signatures_omitted: AtomicU64,
     pub chunks_requested: AtomicU64,
     pub requests_retried: AtomicU64,
+    /// Turn-taking: chunks requested from the waiting end of their link.
+    pub turn_requests: AtomicU64,
     pub announcements: AtomicU64,
     pub chunks_valid: AtomicU64,
     pub chunks_duplicate: AtomicU64,
@@ -507,8 +530,11 @@ impl WaggleStats {
             rx = self.rx(),
             pushed = get(&self.chunks_pushed),
             served = get(&self.chunks_served),
+            signatures_sent = get(&self.signatures_sent),
+            signatures_omitted = get(&self.signatures_omitted),
             requested = get(&self.chunks_requested),
             retried = get(&self.requests_retried),
+            turn_requests = get(&self.turn_requests),
             announcements = get(&self.announcements),
             valid = get(&self.chunks_valid),
             duplicate = get(&self.chunks_duplicate),
@@ -671,23 +697,85 @@ struct PayloadPeer {
     has: Option<CellBitmap>,
     sent_to: CellBitmap,
     received_from: CellBitmap,
+    /// The ordered send stream on which we've queued this payload's signature.
+    signature_sent_on: Option<async_channel::WeakSender<ObjectPieces>>,
     /// What we last told the peer we have.
     announced: Option<CellBitmap>,
     /// Chunks we pushed to the peer, see `max_pushes_per_peer`.
     pushes: usize,
     banned: bool,
+    /// Turn-taking: the chunks we may not push to the peer, if it is on.
+    we_wait: Option<CellBitmap>,
+    /// When the peer first told us it has each chunk.
+    has_since: Vec<Option<Instant>>,
 }
 
 impl PayloadPeer {
-    fn new(count: usize) -> Self {
+    fn new(count: usize, we_wait: Option<CellBitmap>) -> Self {
         Self {
             has: None,
             sent_to: CellBitmap::with_len(count),
             received_from: CellBitmap::with_len(count),
+            signature_sent_on: None,
             announced: None,
             pushes: 0,
             banned: false,
+            we_wait,
+            has_since: vec![None; count],
         }
+    }
+
+    /// Turn-taking: whether the peer is the waiting end for chunk `index`.
+    fn waits(&self, index: usize) -> bool {
+        self.we_wait.as_ref().is_some_and(|we_wait| !we_wait.get(index))
+    }
+
+    /// Records that the peer has `have`, as of `now`.
+    fn update_has(&mut self, have: CellBitmap, now: Instant) {
+        for index in have.ones() {
+            if let Some(since) = self.has_since.get_mut(index) {
+                since.get_or_insert(now);
+            }
+        }
+        self.has = Some(have);
+    }
+
+    fn needs_signature(&self, sender: &PieceSender) -> bool {
+        // Receiving or advertising a valid chunk implies the peer has verified
+        // the payload's signature. Peers keep valid chunks for the payload's life.
+        self.has.as_ref().is_none_or(|has| has.num_set_bits() == 0)
+            && self.received_from.num_set_bits() == 0
+            && !self
+                .signature_sent_on
+                .as_ref()
+                .and_then(|queued_on| queued_on.upgrade())
+                .is_some_and(|queued_on| queued_on.same_channel(sender))
+    }
+
+    /// Turn-taking: when chunk `index` may be requested from the peer, if it
+    /// has it. The waiting end gets `delay` to let the chunk arrive elsewhere.
+    fn requestable_at(&self, index: usize, delay: Duration) -> Option<Instant> {
+        let since = (*self.has_since.get(index)?)?;
+        if self.waits(index) {
+            since.checked_add(delay)
+        } else {
+            Some(since)
+        }
+    }
+
+    /// The chunks the peer has that we may request from it at `now`.
+    fn requestable(&self, now: Instant, delay: Duration) -> Option<CellBitmap> {
+        let has = self.has.as_ref()?;
+        if self.we_wait.is_none() {
+            return Some(has.clone());
+        }
+        let mut requestable = CellBitmap::with_len(has.len());
+        for index in has.ones() {
+            if self.requestable_at(index, delay).is_some_and(|at| at <= now) {
+                requestable.set(index);
+            }
+        }
+        Some(requestable)
     }
 
     /// Whether the peer is known to have the chunk at `index`.
@@ -703,6 +791,19 @@ impl PayloadPeer {
         let has = self.has.as_ref()?;
         Some(has.union(&self.sent_to).union(&self.received_from))
     }
+}
+
+fn new_payload_peer(
+    params: &WaggleParams,
+    object_id: &Root,
+    local: &PeerId,
+    peer: &PeerId,
+) -> PayloadPeer {
+    let count = params.chunk_count;
+    let we_wait = params
+        .turn_taking
+        .then(|| waiting_turns(object_id, local, peer, count));
+    PayloadPeer::new(count, we_wait)
 }
 
 struct PushCandidate<'a> {
@@ -731,6 +832,7 @@ struct Outgoing<'a> {
 
 struct Payload {
     params: WaggleParams,
+    local_peer_id: PeerId,
     topic: Arc<str>,
     stats: Arc<WaggleStats>,
     block_root: Root,
@@ -739,6 +841,8 @@ struct Payload {
     /// messages announcing it.
     announcement: Option<(CellBitmap, Bytes)>,
     payload_chunks_root: Root,
+    signature: Vec<u8>,
+    signature_verified: bool,
     slot: u64,
     chunks: Vec<Chunk>,
     /// When we registered the payload.
@@ -755,6 +859,7 @@ struct Payload {
 impl Payload {
     fn new(
         params: WaggleParams,
+        local_peer_id: PeerId,
         topic: Arc<str>,
         stats: Arc<WaggleStats>,
         payload_chunks_root: Root,
@@ -765,11 +870,14 @@ impl Payload {
             object_id: Bytes::copy_from_slice(&block_root),
             chunks: vec![Chunk::unknown(); params.chunk_count],
             params,
+            local_peer_id,
             topic,
             stats,
             block_root,
             announcement: None,
             payload_chunks_root,
+            signature: mock_signature(payload_chunks_root, params.signature_size),
+            signature_verified: false,
             slot,
             registered: Instant::now(),
             peers: HashMap::new(),
@@ -782,10 +890,10 @@ impl Payload {
     }
 
     fn payload_peer(&mut self, peer_id: PeerId) -> &mut PayloadPeer {
-        let count = self.params.chunk_count;
+        let (params, local, object_id) = (self.params, self.local_peer_id, self.block_root);
         self.peers
             .entry(peer_id)
-            .or_insert_with(|| PayloadPeer::new(count))
+            .or_insert_with(|| new_payload_peer(&params, &object_id, &local, &peer_id))
     }
 
     fn announcement_due(&self, now: Instant) -> bool {
@@ -815,6 +923,18 @@ impl Payload {
             return Some(request_at);
         }
         let request_timeout = self.request_timeout();
+        // Turn-taking: when a chunk we lack becomes requestable from the
+        // waiting end that announced it.
+        let turn_delay = self.params.turn_request_delay;
+        let turns_at = self.peers.values().flat_map(|peer| {
+            self.chunks
+                .iter()
+                .enumerate()
+                .filter(|(index, chunk)| {
+                    matches!(chunk, Chunk::Unknown { .. }) && peer.waits(*index)
+                })
+                .filter_map(move |(index, _)| peer.requestable_at(index, turn_delay))
+        });
         self.chunks
             .iter()
             .filter_map(|chunk| match chunk {
@@ -824,6 +944,7 @@ impl Payload {
                 _ => None,
             })
             .chain(self.request_retry_at)
+            .chain(turns_at)
             .filter(|at| *at > now)
             .min()
     }
@@ -886,20 +1007,37 @@ impl Payload {
     }
 
     /// Our encoding of the valid chunk at `index`, made when first sent.
-    fn encoded_chunk(&mut self, index: usize) -> Option<Bytes> {
+    fn encoded_chunk(&mut self, index: usize, include_signature: bool) -> Option<Bytes> {
         let Some(Chunk::Valid { chunk, encoded, .. }) = self.chunks.get_mut(index) else {
             return None;
         };
         if encoded.is_none() {
-            match encode_chunk(chunk) {
-                Ok(bytes) => *encoded = Some(bytes.into()),
+            match encode_chunk(chunk, &self.signature, self.params.reuse_signature) {
+                Ok(bytes) => *encoded = Some(bytes),
                 Err(err) => {
                     warn!(%err, index, "unable to encode payload chunk");
                     return None;
                 }
             }
         }
-        encoded.clone()
+        let mut bytes = encoded.clone()?;
+        if !include_signature {
+            bytes.truncate(bytes.len() - self.signature.len());
+        }
+        Some(bytes)
+    }
+
+    fn valid_chunk(&self, index: usize, chunk: &PayloadChunk, signature: &[u8]) -> bool {
+        let signature_ok = if self.params.reuse_signature && signature.is_empty() {
+            self.signature_verified
+        } else {
+            signature == self.signature
+        };
+        signature_ok
+            && match &self.chunks[index] {
+                Chunk::Valid { chunk: known, .. } => known.as_ref() == chunk,
+                Chunk::Unknown { .. } => chunk.verify_inclusion_proof(&self.payload_chunks_root),
+            }
     }
 
     /// Queues a message for `peer_id`: the chunk, if any, and our metadata
@@ -912,8 +1050,12 @@ impl Payload {
         have: &CellBitmap,
         out: Outgoing<'_>,
     ) -> bool {
+        let include_signature = out.chunk.is_some()
+            && !self.signature.is_empty()
+            && (!self.params.reuse_signature
+                || self.peers.get(&peer_id).is_none_or(|peer| peer.needs_signature(sender)));
         let encoded_chunk = match out.chunk {
-            Some(index) => match self.encoded_chunk(index) {
+            Some(index) => match self.encoded_chunk(index, include_signature) {
                 Some(bytes) => Some(bytes),
                 None => return false,
             },
@@ -969,9 +1111,18 @@ impl Payload {
             out.chunk.map(|index| index as u8),
         );
 
+        if include_signature {
+            bump(&self.stats.signatures_sent);
+        } else if out.chunk.is_some() && self.params.reuse_signature {
+            bump(&self.stats.signatures_omitted);
+        }
+        let reuse_signature = self.params.reuse_signature;
         let payload_peer = self.payload_peer(peer_id);
         if let Some(index) = out.chunk {
             payload_peer.sent_to.set(index);
+            if reuse_signature && include_signature {
+                payload_peer.signature_sent_on = Some(sender.downgrade());
+            }
         }
         if announce {
             payload_peer.announced = Some(have.clone());
@@ -1034,7 +1185,7 @@ impl Payload {
                 if remaining_pushes == 0 {
                     return None;
                 }
-                let skip = match single_index {
+                let mut skip = match single_index {
                     Some(index) => {
                         payload_peer.has.as_ref()?;
                         if payload_peer.knows(index) {
@@ -1044,6 +1195,13 @@ impl Payload {
                     }
                     None => payload_peer.known_chunks()?,
                 };
+                // Turn-taking: the chunks the peer pushes over our link, not us.
+                if let Some(we_wait) = &payload_peer.we_wait {
+                    if single_index.is_some_and(|index| we_wait.get(index)) {
+                        return None;
+                    }
+                    skip = skip.union(we_wait);
+                }
                 Some(PushCandidate {
                     peer_id: *peer_id,
                     sender,
@@ -1198,14 +1356,14 @@ impl Payload {
                 if payload_peer.banned || unanswered >= max_unanswered {
                     return None;
                 }
-                let has = payload_peer.has.as_ref()?;
+                let has = payload_peer.requestable(now, self.params.turn_request_delay)?;
                 if has.intersection(&missing_chunks).num_set_bits() == 0 {
                     return None;
                 }
                 Some(RequestCandidate {
                     peer_id: *peer_id,
                     sender,
-                    has: has.clone(),
+                    has,
                     unanswered,
                     outstanding: outstanding.get(peer_id).copied().unwrap_or_default(),
                     request: CellBitmap::with_len(count),
@@ -1271,7 +1429,11 @@ impl Payload {
                 self.request_retry_at = now.checked_add(self.params.request_retry_delay);
                 continue;
             }
+            let waiting_end = self.peers.get(&candidate.peer_id);
             for index in candidate.request.ones() {
+                if waiting_end.is_some_and(|peer| peer.waits(index)) {
+                    bump(&self.stats.turn_requests);
+                }
                 if let Some(Chunk::Unknown { requested }) = self.chunks.get_mut(index) {
                     bump(&self.stats.chunks_requested);
                     if let Some((previous_peer, _)) = requested {
@@ -1295,6 +1457,7 @@ struct Message {
     block_root: Root,
     metadata: Option<ChunkMetadata>,
     chunk: Option<Arc<PayloadChunk>>,
+    signature: Bytes,
 }
 
 impl Message {
@@ -1312,16 +1475,38 @@ impl Message {
                     .ok_or_else(|| "malformed metadata".to_string())
             })
             .transpose()?;
-        let chunk = pieces
-            .pieces
-            .as_ref()
-            .map(|chunk| decode_chunk(chunk, params))
-            .transpose()?
-            .map(Arc::new);
+        let (chunk, signature) = if let Some(bytes) = &pieces.pieces {
+            let (start, end) = if params.reuse_signature {
+                let header = bytes
+                    .first_chunk::<CHUNK_LENGTH_PREFIX>()
+                    .ok_or_else(|| "missing compressed chunk length".to_string())?;
+                let len = u32::from_le_bytes(*header) as usize;
+                let end = CHUNK_LENGTH_PREFIX
+                    .checked_add(len)
+                    .filter(|end| *end <= bytes.len())
+                    .ok_or_else(|| "invalid compressed chunk length".to_string())?;
+                let suffix_len = bytes.len() - end;
+                if suffix_len != 0 && suffix_len != params.signature_size {
+                    return Err("invalid chunk signature length".to_string());
+                }
+                (CHUNK_LENGTH_PREFIX, end)
+            } else {
+                let end = bytes
+                    .len()
+                    .checked_sub(params.signature_size)
+                    .ok_or_else(|| "missing chunk signature".to_string())?;
+                (0, end)
+            };
+            let chunk = decode_chunk(&bytes[start..end], params)?;
+            (Some(Arc::new(chunk)), bytes.slice(end..))
+        } else {
+            (None, Bytes::new())
+        };
         Ok(Self {
             block_root,
             metadata,
             chunk,
+            signature,
         })
     }
 }
@@ -1330,6 +1515,7 @@ impl Message {
 /// `PayloadDisseminationService`, minus the chain.
 pub struct WaggleService {
     params: WaggleParams,
+    local_peer_id: PeerId,
     topic: Arc<str>,
     message_recv: mpsc::Receiver<ServiceMessage>,
     topic_events: async_channel::Receiver<TopicEvent>,
@@ -1345,6 +1531,7 @@ impl WaggleService {
     /// Spawns the service of `topic`, whose events arrive on `topic_events`.
     pub fn spawn(
         params: WaggleParams,
+        local_peer_id: PeerId,
         topic: &str,
         topic_events: async_channel::Receiver<TopicEvent>,
         seed: u64,
@@ -1354,6 +1541,7 @@ impl WaggleService {
         let stats = Arc::new(WaggleStats::default());
         let service = WaggleService {
             params,
+            local_peer_id,
             topic: Arc::from(topic),
             message_recv,
             topic_events,
@@ -1439,10 +1627,11 @@ impl WaggleService {
                 slot,
                 chunks,
             }) => {
-                let (params, topic, stats) = (self.params, self.topic.clone(), self.stats.clone());
+                let (params, local, topic, stats) =
+                    (self.params, self.local_peer_id, self.topic.clone(), self.stats.clone());
                 let payload = self.payloads.entry(block_root).or_insert_with(|| {
                     event!("waggle_payload_tracked", block_root = hex_bytes(&block_root));
-                    Payload::new(params, topic, stats, payload_chunks_root, block_root, slot)
+                    Payload::new(params, local, topic, stats, payload_chunks_root, block_root, slot)
                 });
                 if let Some(chunks) = chunks {
                     if chunks.len() != payload.chunks.len() {
@@ -1464,6 +1653,8 @@ impl WaggleService {
                         new_chunks.push(index);
                     }
                     payload.complete = true;
+                    // The builder has the signature before publishing its chunks.
+                    payload.signature_verified = true;
                     // Peers that don't track the payload yet get the chunks
                     // pushed once they tell us that they do.
                     payload.push_chunks(new_chunks, &self.peers, &mut self.rng);
@@ -1561,18 +1752,13 @@ impl WaggleService {
                 self.penalize_peer(peer_id, Some(message.block_root), "waggle_duplicate_chunk");
                 return;
             }
-            peer.received_from.set(index);
-            let valid = match &payload.chunks[index] {
-                Chunk::Valid { chunk, .. } => **chunk == *message_chunk,
-                Chunk::Unknown { .. } => {
-                    message_chunk.verify_inclusion_proof(&payload.payload_chunks_root)
-                }
-            };
-            if !valid {
+            if !payload.valid_chunk(index, &message_chunk, &message.signature) {
                 bump(&self.stats.chunks_dropped);
                 self.penalize_peer(peer_id, Some(message.block_root), "waggle_invalid_chunk");
                 return;
             }
+            payload.payload_peer(peer_id).received_from.set(index);
+            payload.signature_verified |= !message.signature.is_empty();
             if let Chunk::Unknown { requested } = payload.chunks[index] {
                 bump(&self.stats.chunks_valid);
                 // The peer we requested the chunk from, if it let the request
@@ -1608,10 +1794,11 @@ impl WaggleService {
             self.penalize_peer(peer_id, Some(message.block_root), "waggle_wrong_slot");
             return;
         }
+        let (params, local, object_id) = (payload.params, payload.local_peer_id, payload.block_root);
         let peer = payload
             .peers
             .entry(peer_id)
-            .or_insert_with(|| PayloadPeer::new(count));
+            .or_insert_with(|| new_payload_peer(&params, &object_id, &local, &peer_id));
         if peer
             .has
             .as_ref()
@@ -1625,7 +1812,7 @@ impl WaggleService {
         if first_metadata {
             peer.announced = None;
         }
-        peer.has = Some(metadata.have.clone());
+        peer.update_has(metadata.have.clone(), Instant::now());
 
         // Serve requests right away. We never send a peer a chunk twice.
         let mut send = vec![];
@@ -1736,6 +1923,8 @@ impl WaggleService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk_signing::hash_pair;
+    use crate::coding::sha256;
 
     fn params() -> WaggleParams {
         WaggleParams::default()
@@ -1778,12 +1967,133 @@ mod tests {
             assert_eq!(chunks.len(), 64);
             for chunk in &chunks {
                 assert!(chunk.verify_inclusion_proof(&root));
-                let decoded = decode_chunk(&encode_chunk(chunk).unwrap(), &params()).unwrap();
+                let encoded = encode_chunk(chunk, &[], false).unwrap();
+                let decoded = decode_chunk(&encoded, &params()).unwrap();
                 assert_eq!(&decoded, chunk.as_ref());
             }
             let parts: Vec<&[u8]> = chunks.iter().map(|c| c.chunk.as_slice()).collect();
             assert_eq!(reassemble(&parts, &params()).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn signed_chunks_add_raw_bytes_to_the_waggle_frame() {
+        let p = WaggleParams {
+            signature_size: 2400,
+            chunk_count: 2,
+            ..params()
+        };
+        let unsigned = WaggleParams {
+            signature_size: 0,
+            ..p
+        };
+        let (chunks, root) = build_payload_chunks(&payload(1024), &p).unwrap();
+        let mut tracked = Payload::new(
+            p,
+            PeerId::random(),
+            Arc::from("/test"),
+            Arc::default(),
+            root,
+            root,
+            1,
+        );
+        let mut frame = ObjectPieces {
+            object_id: Bytes::copy_from_slice(&root),
+            metadata: None,
+            pieces: Some(encode_chunk(&chunks[0], &[], false).unwrap()),
+        };
+        let unsigned_len = frame.pieces.as_ref().unwrap().len();
+        assert!(Message::decode(&frame, &p).is_err());
+        assert_eq!(p.max_message_size(), unsigned.max_message_size() + 2400);
+        assert_eq!(
+            p.request_timeout_for(512) - unsigned.request_timeout_for(512),
+            p.request_timeout_per_byte * 2400,
+        );
+
+        frame.pieces = Some(encode_chunk(&chunks[0], &tracked.signature, false).unwrap());
+        assert_eq!(frame.pieces.as_ref().unwrap().len(), unsigned_len + 2400);
+        let message = Message::decode(&frame, &p).unwrap();
+        let chunk = message.chunk.unwrap();
+        assert_eq!(chunk, chunks[0]);
+        assert!(tracked.valid_chunk(0, &chunk, &message.signature));
+        let mut wrong_signature = message.signature.to_vec();
+        wrong_signature[0] ^= 1;
+        assert!(!tracked.valid_chunk(0, &chunk, &wrong_signature));
+        tracked.chunks[0] = Chunk::valid(chunk);
+        assert_eq!(tracked.encoded_chunk(0, true), frame.pieces);
+    }
+
+    #[test]
+    fn signature_reuse_follows_queued_streams_and_peer_announcements() {
+        let params = WaggleParams {
+            signature_size: 2400,
+            reuse_signature: true,
+            chunk_count: 4,
+            ..params()
+        };
+        assert!(params.validate().is_ok());
+        let (chunks, root) = build_payload_chunks(&payload(4096), &params).unwrap();
+        let make_payload = || {
+            Payload::new(
+                params,
+                PeerId::random(),
+                Arc::from("/test"),
+                Arc::default(),
+                root,
+                root,
+                1,
+            )
+        };
+        let mut source = make_payload();
+        source.chunks = chunks.into_iter().map(Chunk::valid).collect();
+        let have = source.have();
+        let peer = PeerId::random();
+        let (sender, queue) = async_channel::bounded(1);
+        sender
+            .try_send(ObjectPieces {
+                object_id: Bytes::new(),
+                metadata: None,
+                pieces: None,
+            })
+            .unwrap();
+        assert!(!source.send_chunk(0, peer, &sender, &have));
+        queue.try_recv().unwrap();
+
+        assert!(source.send_chunk(0, peer, &sender, &have));
+        let full_frame = queue.try_recv().unwrap();
+        let full = Message::decode(&full_frame, &params).unwrap();
+        assert_eq!(full.signature.len(), 2400);
+        assert!(source.send_chunk(1, peer, &sender, &have));
+        let short_frame = queue.try_recv().unwrap();
+        let short = Message::decode(&short_frame, &params).unwrap();
+        assert!(short.signature.is_empty());
+
+        let mut receiver = make_payload();
+        let short_chunk = short.chunk.unwrap();
+        assert!(!receiver.valid_chunk(1, &short_chunk, &[]));
+        assert!(receiver.valid_chunk(0, &full.chunk.unwrap(), &full.signature));
+        receiver.signature_verified = true;
+        assert!(receiver.valid_chunk(1, &short_chunk, &[]));
+        let mut damaged = short_chunk.as_ref().clone();
+        damaged.proof[0][0] ^= 1;
+        assert!(!receiver.valid_chunk(1, &damaged, &[]));
+
+        let (fresh_sender, fresh_queue) = async_channel::bounded(1);
+        assert!(source.send_chunk(2, peer, &fresh_sender, &have));
+        let reconnected = Message::decode(&fresh_queue.try_recv().unwrap(), &params).unwrap();
+        assert_eq!(reconnected.signature, full.signature);
+
+        let already_has_one = PeerId::random();
+        let mut advertised = CellBitmap::with_len(params.chunk_count);
+        advertised.set(0);
+        source
+            .payload_peer(already_has_one)
+            .update_has(advertised, Instant::now());
+        assert!(source.send_chunk(3, already_has_one, &fresh_sender, &have));
+        let announced = Message::decode(&fresh_queue.try_recv().unwrap(), &params).unwrap();
+        assert!(announced.signature.is_empty());
+        assert_eq!(source.stats.signatures_sent.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(source.stats.signatures_omitted.load(AtomicOrdering::Relaxed), 2);
     }
 
     #[test]
@@ -1796,6 +2106,55 @@ mod tests {
         let (chunks, root) = build_payload_chunks(b"abcd", &p).unwrap();
         assert_eq!(root, hash_pair(&sha256(b"ab"), &sha256(b"cd")));
         assert_eq!(chunks[1].proof, vec![sha256(b"ab")]);
+    }
+
+    #[test]
+    fn exactly_one_end_of_a_link_pushes_each_chunk() {
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let root = sha256(b"payload");
+        let a_waits = waiting_turns(&root, &a, &b, 64);
+        let b_waits = waiting_turns(&root, &b, &a, 64);
+        for index in 0..64 {
+            assert_ne!(a_waits.get(index), b_waits.get(index), "chunk {index}");
+        }
+        // About half each: a fair hash gives both ends a share.
+        assert!((16..=48).contains(&a_waits.num_set_bits()), "{}", a_waits.num_set_bits());
+        // Another payload orders the turns differently.
+        assert_ne!(waiting_turns(&sha256(b"other"), &a, &b, 64), a_waits);
+    }
+
+    #[test]
+    fn the_waiting_end_is_asked_only_after_the_turn_delay() {
+        let (local, peer) = (PeerId::random(), PeerId::random());
+        let p = WaggleParams {
+            turn_taking: true,
+            ..params()
+        };
+        let root = sha256(b"payload");
+        let mut payload_peer = new_payload_peer(&p, &root, &local, &peer);
+        let waits = (0..64).find(|index| payload_peer.waits(*index)).unwrap();
+        let pushes = (0..64).find(|index| !payload_peer.waits(*index)).unwrap();
+        let mut have = CellBitmap::with_len(64);
+        have.set(waits);
+        have.set(pushes);
+        let start = Instant::now();
+        payload_peer.update_has(have.clone(), start);
+
+        let delay = p.turn_request_delay;
+        let early = payload_peer.requestable(start + delay / 2, delay).unwrap();
+        assert!(early.get(pushes) && !early.get(waits));
+        let late = payload_peer.requestable(start + delay, delay).unwrap();
+        assert!(late.get(pushes) && late.get(waits));
+        // A repeated announcement doesn't restart the wait.
+        payload_peer.update_has(have, start + delay);
+        assert_eq!(payload_peer.requestable_at(waits, delay), Some(start + delay));
+
+        // Without turn-taking every announced chunk is requestable at once.
+        let mut plain = new_payload_peer(&params(), &root, &local, &peer);
+        let mut have = CellBitmap::with_len(64);
+        have.set(waits);
+        plain.update_has(have, start);
+        assert!(plain.requestable(start, delay).unwrap().get(waits));
     }
 
     #[test]
